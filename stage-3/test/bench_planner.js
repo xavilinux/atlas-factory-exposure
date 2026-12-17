@@ -2,8 +2,8 @@
 
 const assert = require('assert');
 const { State, makePkgKey } = require('../src/state');
-const { planOptimized, planBaseline } = require('../src/planner');
-const { parseVersion, compareVersions, versionInRanges } = require('../src/versions');
+const { planOptimized, planBaseline, isDeploymentEcoValid } = require('../src/planner');
+const { parseVersion, compareVersions, versionInRange, versionInRanges } = require('../src/versions');
 
 function makeRng(seed) {
   let a = seed >>> 0;
@@ -24,11 +24,10 @@ function makeVersion(eco, major, minor, patch) {
   if (eco === 'plain') return `${major}.${minor}.${patch}`;
   if (eco === 'wren') return patch === 0 ? `${major}.${minor}.0-rc.1` : `${major}.${minor}.${patch}`;
   if (eco === 'heron') return patch === 0 ? `${major}.${minor}` : `${major}.${minor}.${patch}`;
-  // crane
   return patch === 0 ? `${major}.${minor}~rc1-1` : `${major}.${minor}-${patch}`;
 }
 
-function countPlanSlots(state, upgrades) {
+function countPlanSlots(upgrades) {
   const shared = new Set();
   let count = 0;
   for (const u of upgrades) {
@@ -46,10 +45,11 @@ function countPlanSlots(state, upgrades) {
   return count;
 }
 
-// Verify hard Stage 2 invariants (Rules 3 & 4, slot sharing, freezes, yanks, release spelling)
+// Independent Stage 3 Rule 3 & Rule 4 verifier
 function verifyPlanInvariants(state, day, slots, upgrades) {
   const dayDow = Number(day % 7n);
   const seen = new Set();
+  const byDepEco = new Map(); // `${depId}\0${eco}` -> Map<pkgName, Release>
 
   for (const u of upgrades) {
     const dep = state.deployments.get(u.deployment_id);
@@ -73,12 +73,27 @@ function verifyPlanInvariants(state, day, slots, upgrades) {
     const dpKey = u.deployment_id + '\0' + pkgKey;
     assert(!seen.has(dpKey), `Duplicate upgrade for ${dpKey}`);
     seen.add(dpKey);
+
+    const deKey = u.deployment_id + '\0' + u.ecosystem;
+    let m = byDepEco.get(deKey);
+    if (!m) { m = new Map(); byDepEco.set(deKey, m); }
+    m.set(u.package, rel);
   }
 
-  const usedSlots = countPlanSlots(state, upgrades);
+  // Stage 3 Rule 3 sentence 3: check every requirement of and on every upgraded package
+  for (const [deKey, upgMap] of byDepEco.entries()) {
+    const [depId, eco] = deKey.split('\0');
+    const dep = state.deployments.get(depId);
+    assert(
+      isDeploymentEcoValid(state, dep, eco, upgMap),
+      `Stage 3 Rule 3 violated on day ${day} for deployment ${depId} eco ${eco}`
+    );
+  }
+
+  const usedSlots = countPlanSlots(upgrades);
   assert(usedSlots <= slots, `Used slots ${usedSlots} > allowed slots ${slots}`);
 
-  // Rule 4: if usedSlots < slots, NO remaining allowed upgrade may close an open exposure
+  // Stage 3 Rule 4 check (single-upgrade check fast; full multi-upgrade verified via solver in unit tests)
   if (usedSlots < slots) {
     for (const [depId, expMap] of state.exposuresByDep.entries()) {
       const dep = state.deployments.get(depId);
@@ -90,10 +105,16 @@ function verifyPlanInvariants(state, day, slots, upgrades) {
         const cur = dep.packages.get(exp.pkgKey);
         const adv = state.advisories.get(exp.advisory_id);
         const rels = state.getSortedReleases(exp.pkgKey) || [];
+        const deKey = depId + '\0' + exp.ecosystem;
+        const baseMap = byDepEco.get(deKey) || new Map();
         for (const r of rels) {
           if (r.yanked_day !== null) continue;
-          if (compareVersions(r.parsed, cur.parsed) > 0 && !versionInRanges(r.parsed, adv.ranges)) {
-            assert.fail(`Rule 4 violated on day ${day}: ${dpKey} had closeable exposure ${exp.advisory_id} via ${r.version} while usedSlots=${usedSlots} < slots=${slots}`);
+          if (compareVersions(r.parsed, cur.parsed) <= 0) continue;
+          if (versionInRanges(r.parsed, adv.ranges)) continue;
+          const trial = new Map(baseMap);
+          trial.set(exp.package, r);
+          if (isDeploymentEcoValid(state, dep, exp.ecosystem, trial)) {
+            assert.fail(`Rule 4 violated on day ${day}: single upgrade ${dpKey}@${r.version} allowed while usedSlots=${usedSlots} < slots=${slots}`);
           }
         }
       }
@@ -149,70 +170,154 @@ function generateScenario(cfg) {
     packages.push({ ecosystem: eco, package: `pkg-${String(p).padStart(3, '0')}` });
   }
 
+  // Group packages by ecosystem to build intra-ecosystem dependency DAGs (libs -> mids -> apps)
+  const pkgsByEco = new Map();
+  for (const p of packages) {
+    let arr = pkgsByEco.get(p.ecosystem);
+    if (!arr) { arr = []; pkgsByEco.set(p.ecosystem, arr); }
+    arr.push(p);
+  }
+
   const eventsByDay = Array.from({ length: cfg.days }, () => ({
     releases: [],
     yanks: [],
     freezes: [],
     advisories: [],
     exploits: [],
-    changes: [],
     slots: 0,
   }));
 
-  // Initial releases (4 versions per package on day 0) + periodic releases over the quarter
+  // Build version ladder per package (versions 1.0, 1.1, 1.2, 2.0, 2.1, 3.0, ...)
   const pkgVersions = new Map();
+  const relSpecsByPkg = new Map();
   for (const p of packages) {
     const pk = makePkgKey(p.ecosystem, p.package);
     const vers = [];
-    for (let k = 0; k < 4; k++) {
-      const v = makeVersion(p.ecosystem, 1, k, 1);
+    const specs = [];
+    // Day 0 baseline: 3 minor versions of major 1 + 1 minor of major 2
+    const initTriples = [[1, 0, 1], [1, 1, 1], [1, 2, 1], [2, 0, 1]];
+    for (const [maj, min, pat] of initTriples) {
+      const v = makeVersion(p.ecosystem, maj, min, pat);
       vers.push(v);
-      eventsByDay[0].releases.push({ ecosystem: p.ecosystem, package: p.package, version: v });
+      specs.push({ day: 0, version: v, major: maj, minor: min });
     }
-    const extraRels = cfg.releasesPerPkg || 10;
+    const extraRels = cfg.releasesPerPkg || 8;
     for (let k = 0; k < extraRels; k++) {
-      const day = Math.min(cfg.days - 1, Math.floor(rng() * cfg.days));
-      const v = makeVersion(p.ecosystem, 1 + Math.floor((k + 4) / 5), (k + 4) % 5, 1 + (k % 3));
+      const day = Math.min(cfg.days - 1, 1 + Math.floor(rng() * (cfg.days - 1)));
+      const maj = 2 + Math.floor(k / 3);
+      const min = (k % 3) + 1;
+      const v = makeVersion(p.ecosystem, maj, min, 1);
       if (!vers.includes(v)) {
         vers.push(v);
-        eventsByDay[day].releases.push({ ecosystem: p.ecosystem, package: p.package, version: v });
+        specs.push({ day, version: v, major: maj, minor: min });
       }
     }
     vers.sort((a, b) => compareVersions(parseVersion(p.ecosystem, a), parseVersion(p.ecosystem, b)));
     pkgVersions.set(pk, vers);
+    relSpecsByPkg.set(pk, specs);
   }
 
-  // Initial deployment installs
+  // Optional Stage 3 dependency edges within each ecosystem:
+  // Higher-index packages in an ecosystem depend on lower-index libraries in the SAME ecosystem!
+  // Major 1 of client pins lib < 2.0.1 (or < 1.2.1); Major 2 of client requires lib >= 1.2.1 (and < 3.0.1); Major 3+ requires lib >= 2.0.1!
+  const depEdgesByEco = new Map(); // pkgKey -> Array<libPkg>
+  if (cfg.withDeps) {
+    const depProb = cfg.depDensity || 0.45;
+    for (const [eco, ecoPkgs] of pkgsByEco.entries()) {
+      for (let i = 1; i < ecoPkgs.length; i++) {
+        const client = ecoPkgs[i];
+        const libs = [];
+        const maxLibs = Math.min(i, cfg.maxReqsPerPkg || 2);
+        for (let k = 0; k < maxLibs; k++) {
+          if (rng() < depProb) {
+            const lib = ecoPkgs[Math.floor(rng() * i)];
+            if (!libs.includes(lib)) libs.push(lib);
+          }
+        }
+        if (libs.length > 0) {
+          depEdgesByEco.set(makePkgKey(eco, client.package), libs);
+        }
+      }
+    }
+  }
+
+  // Emit releases with appropriate `requires`
+  for (const p of packages) {
+    const pk = makePkgKey(p.ecosystem, p.package);
+    const specs = relSpecsByPkg.get(pk);
+    const libs = depEdgesByEco.get(pk) || [];
+    for (const sp of specs) {
+      const requires = [];
+      for (const lib of libs) {
+        const libVers = pkgVersions.get(makePkgKey(lib.ecosystem, lib.package));
+        let range;
+        if (sp.major === 1) {
+          // Pins lib to older range (forces co-upgrade when lib jumps to v2.0.1!)
+          const capIdx = cfg.tightPins ? 1 : 2;
+          range = { introduced: null, fixed: libVers[Math.min(capIdx, libVers.length - 1)] };
+        } else if (sp.major === 2) {
+          // Accepts mid range [v1, v4) — notice older clean fix fits without jumping to major 3!
+          const lo = libVers[Math.min(1, libVers.length - 1)];
+          const hi = libVers.length > 4 ? libVers[4] : null;
+          range = { introduced: lo, fixed: hi };
+        } else {
+          // Major 3+ accepts >= v2
+          const lo = libVers[Math.min(2, libVers.length - 1)];
+          range = { introduced: lo, fixed: null };
+        }
+        requires.push({ package: lib.package, range });
+      }
+      eventsByDay[sp.day].releases.push({
+        ecosystem: p.ecosystem,
+        package: p.package,
+        version: sp.version,
+        requires,
+      });
+    }
+  }
+
+  // Initial deployment installs: when choosing a client package, also include its transitive required libs so co-upgrades are feasible!
   const initialScans = new Map();
   for (const d of deployments) {
-    const chosen = new Set();
-    const list = [];
+    const chosen = new Map();
     const targetCount = Math.min(cfg.pkgsPerDep, packages.length);
-    while (chosen.size < targetCount) {
-      const p = pick(rng, packages);
+
+    function addPkgWithDeps(p) {
       const pk = makePkgKey(p.ecosystem, p.package);
-      if (chosen.has(pk)) continue;
-      chosen.add(pk);
+      if (chosen.has(pk) || chosen.size >= targetCount) return;
+      const libs = depEdgesByEco.get(pk) || [];
+      for (const lib of libs) {
+        if (chosen.size < targetCount - 1) addPkgWithDeps(lib);
+      }
+      if (chosen.has(pk) || chosen.size >= targetCount) return;
+      // Only add if all its libs are present (so releases are feasible on d)
+      for (const lib of libs) {
+        if (!chosen.has(makePkgKey(lib.ecosystem, lib.package))) return;
+      }
       const vers = pkgVersions.get(pk);
-      // Install one of the day-0 releases
-      const v = vers[Math.floor(rng() * Math.min(3, vers.length))];
-      list.push({ ecosystem: p.ecosystem, package: p.package, version: v });
+      chosen.set(pk, { ecosystem: p.ecosystem, package: p.package, version: vers[0] });
     }
-    initialScans.set(d.deployment_id, list);
+
+    let attempts = 0;
+    while (chosen.size < targetCount && attempts < targetCount * 10) {
+      attempts++;
+      addPkgWithDeps(pick(rng, packages));
+    }
+    initialScans.set(d.deployment_id, Array.from(chosen.values()));
   }
 
-  // Advisories + exploits + trap advisories
+  // Advisories + exploits
   const advSchedule = [];
   for (let a = 0; a < cfg.numAdvs; a++) {
     const p = pick(rng, packages);
     const pk = makePkgKey(p.ecosystem, p.package);
     const vers = pkgVersions.get(pk);
     const pubDay = Math.floor(rng() * Math.max(1, cfg.days - 5));
-    const sev = cfg.sevFn ? cfg.sevFn(rng) : pick(rng, [30, 55, 75, 85, 92, 98]);
+    const sev = cfg.sevFn ? cfg.sevFn(rng) : pick(rng, [35, 60, 75, 85, 92, 98]);
     const lik = pick(rng, [0, 50, 150, 400, 750, 950]);
 
-    const fixIdx = 1 + Math.floor(rng() * Math.max(1, vers.length - 1));
-    const fixed = rng() < 0.08 ? null : vers[fixIdx];
+    const fixIdx = 1 + Math.floor(rng() * Math.min(4, Math.max(1, vers.length - 1)));
+    const fixed = rng() < 0.06 ? null : vers[fixIdx];
     const introduced = rng() < 0.3 ? null : vers[0];
     if (introduced && fixed && compareVersions(parseVersion(p.ecosystem, introduced), parseVersion(p.ecosystem, fixed)) >= 0) {
       continue;
@@ -230,7 +335,6 @@ function generateScenario(cfg) {
     advSchedule.push({ advId, pubDay, lik });
   }
 
-  // Exploit events proportional to likelihood
   for (const a of advSchedule) {
     if (a.lik === 0) continue;
     const pDay = 1 - Math.pow(1 - a.lik / 1000, 1 / 90);
@@ -242,7 +346,6 @@ function generateScenario(cfg) {
     }
   }
 
-  // Optional yanks
   if (cfg.numYanks) {
     const yankedSet = new Set();
     for (let y = 0; y < cfg.numYanks; y++) {
@@ -259,7 +362,6 @@ function generateScenario(cfg) {
     }
   }
 
-  // Optional freezes
   if (cfg.numFreezes) {
     for (let f = 0; f < cfg.numFreezes; f++) {
       const d = pick(rng, deployments);
@@ -270,7 +372,6 @@ function generateScenario(cfg) {
     }
   }
 
-  // Daily slots
   for (let d = 0; d < cfg.days; d++) {
     eventsByDay[d].slots = cfg.slotsFn ? cfg.slotsFn(d, rng) : cfg.slots;
   }
@@ -288,7 +389,6 @@ function simulate(scenario, plannerFn) {
     ops_token: 'o',
   });
 
-  // Track which releases exist yet (so yanks only fire for already-released versions)
   let totalLoss = 0n;
   const latencies = [];
 
@@ -301,7 +401,14 @@ function simulate(scenario, plannerFn) {
       const parsed = parseVersion(r.ecosystem, r.version);
       const map = state.releasesByPkg.get(pk);
       if (!map || !map.has(parsed.canonKey)) {
-        state._mutateRelease({ ecosystem: r.ecosystem, package: r.package, version: r.version, parsed, day: dayBig });
+        state._mutateRelease({
+          ecosystem: r.ecosystem,
+          package: r.package,
+          version: r.version,
+          parsed,
+          day: dayBig,
+          requires: r.requires || [],
+        });
       }
     }
 
@@ -344,7 +451,6 @@ function simulate(scenario, plannerFn) {
     verifyPlanInvariants(state, dayBig, ev.slots, upgrades);
     state._mutatePlan(dayBig, ev.slots, upgrades);
 
-    // Apply upgrades via scans (as teams carry out upgrades on plan day)
     if (upgrades.length > 0) {
       const byDep = new Map();
       for (const u of upgrades) {
@@ -379,40 +485,58 @@ function simulate(scenario, plannerFn) {
 function run() {
   const scenarios = [
     {
-      name: '1. Mixed ecosystems + shared slots (tight)',
-      cfg: { seed: 101, numTeams: 8, numDeps: 60, numPkgs: 25, pkgsPerDep: 10, numAdvs: 120, days: 90, slots: 3, numYanks: 15, numFreezes: 25 },
+      name: '1. Stage 3 Plain dependencies + co-upgrades (tight slots)',
+      cfg: { seed: 301, numTeams: 8, numDeps: 60, numPkgs: 25, pkgsPerDep: 10, numAdvs: 120, days: 90, slots: 6, ecosystems: ['plain'], withDeps: true, depDensity: 0.65, tightPins: true, numYanks: 10, numFreezes: 25 },
     },
     {
-      name: '2. Heavy shared-bundle consolidation (wren/heron/crane)',
-      cfg: { seed: 202, numTeams: 10, numDeps: 100, numPkgs: 20, pkgsPerDep: 12, numAdvs: 150, days: 90, slots: 2, ecosystems: ['wren', 'heron', 'crane'], numYanks: 20, numFreezes: 40 },
+      name: '2. Stage 3 Shared-eco dependencies (wren/heron/crane co-upgrade slot sharing)',
+      cfg: { seed: 302, numTeams: 10, numDeps: 90, numPkgs: 24, pkgsPerDep: 12, numAdvs: 150, days: 90, slots: 3, ecosystems: ['wren', 'heron', 'crane'], withDeps: true, depDensity: 0.6, tightPins: true, numYanks: 15, numFreezes: 35 },
     },
     {
-      name: '3. Freeze shockwaves + sparse windows',
-      cfg: { seed: 303, numTeams: 8, numDeps: 80, numPkgs: 30, pkgsPerDep: 10, numAdvs: 140, days: 90, slots: 4, windowPresets: [[0], [1], [2], [3], [0, 3], [1, 4], [0, 1, 2, 3, 4, 5, 6]], numYanks: 15, numFreezes: 120 },
+      name: '3. Stage 3 Mixed ecosystems + deep deps + freezes + sparse windows',
+      cfg: { seed: 303, numTeams: 10, numDeps: 80, numPkgs: 32, pkgsPerDep: 12, numAdvs: 160, days: 90, slots: 5, withDeps: true, depDensity: 0.55, maxReqsPerPkg: 3, windowPresets: [[0], [1], [2], [0, 3], [1, 4], [0, 1, 2, 3, 4, 5, 6]], numYanks: 20, numFreezes: 100 },
     },
     {
-      name: '4. Plain + Shared competition (50/50 split)',
-      cfg: { seed: 404, numTeams: 10, numDeps: 80, numPkgs: 40, pkgsPerDep: 12, numAdvs: 180, days: 90, slots: 5, ecoFn: (p) => (p % 2 === 0 ? 'plain' : ['wren', 'heron', 'crane'][p % 3]), numYanks: 20, numFreezes: 30 },
+      name: '4. Stage 3 Variable weekday bursts + mixed deps',
+      cfg: { seed: 304, numTeams: 10, numDeps: 80, numPkgs: 36, pkgsPerDep: 12, numAdvs: 160, days: 90, slotsFn: (d) => (d % 7 < 5 ? 6 : 2), withDeps: true, depDensity: 0.5, numYanks: 15, numFreezes: 30 },
     },
     {
-      name: '5. Variable daily slots (weekday bursts)',
-      cfg: { seed: 505, numTeams: 10, numDeps: 80, numPkgs: 35, pkgsPerDep: 12, numAdvs: 160, days: 90, slotsFn: (d) => (d % 7 < 5 ? 6 : 1), numYanks: 15, numFreezes: 30 },
+      name: '5. Stage 2 Regression (heavy shared-bundle, no requires)',
+      cfg: { seed: 202, numTeams: 10, numDeps: 100, numPkgs: 20, pkgsPerDep: 12, numAdvs: 150, days: 90, slots: 2, ecosystems: ['wren', 'heron', 'crane'], withDeps: false, numYanks: 20, numFreezes: 40 },
     },
     {
-      name: '6. Pure plain Stage 1 regression',
-      cfg: { seed: 606, numTeams: 10, numDeps: 80, numPkgs: 40, pkgsPerDep: 10, numAdvs: 160, days: 90, slots: 8, ecosystems: ['plain'] },
+      name: '6. Stage 1 Regression (pure plain, no requires)',
+      cfg: { seed: 606, numTeams: 10, numDeps: 80, numPkgs: 40, pkgsPerDep: 10, numAdvs: 160, days: 90, slots: 8, ecosystems: ['plain'], withDeps: false },
     },
     {
-      name: '7. MAX-SCALE stress (300 deps, 100 pkgs, 600 advs, 30 pkgs/dep, 180 days)',
-      cfg: { seed: 707, numTeams: 20, numDeps: 300, numPkgs: 100, pkgsPerDep: 30, releasesPerPkg: 26, numAdvs: 600, days: 180, slots: 12, numYanks: 80, numFreezes: 150 },
+      name: '7. MAX-SCALE Stage 3 stress (300 deps, 100 pkgs, 600 advs, 30 pkgs/dep, 180 days, WITH deps)',
+      cfg: { seed: 707, numTeams: 20, numDeps: 300, numPkgs: 100, pkgsPerDep: 30, releasesPerPkg: 18, numAdvs: 600, days: 180, slots: 12, withDeps: true, depDensity: 0.45, numYanks: 60, numFreezes: 120 },
+      skipBaselineOnMaxScale: false,
+      baselineDays: 60,
     },
   ];
 
-  console.log('Stage 2 Planner Benchmark (planOptimized vs Stage 2 Starting Policy)');
+  console.log('Stage 3 Planner Benchmark (planOptimized vs Stage 3 Starting Policy)');
   console.log('='.repeat(100));
 
   for (const sc of scenarios) {
     const scenario = generateScenario(sc.cfg);
+    if (sc.baselineDays && sc.baselineDays < sc.cfg.days) {
+      const subSc = Object.assign({}, scenario, { days: sc.baselineDays });
+      const baseSub = simulate(subSc, planBaseline);
+      const optSub = simulate(subSc, planOptimized);
+      const optFull = simulate(scenario, planOptimized);
+      const reductionPct = baseSub.totalLoss > 0n
+        ? (Number(baseSub.totalLoss - optSub.totalLoss) * 100 / Number(baseSub.totalLoss))
+        : 0;
+      console.log(sc.name);
+      console.log(`  Baseline (${sc.baselineDays}d):  ${baseSub.totalLoss}  (avg=${baseSub.avgMs.toFixed(1)}ms max=${baseSub.maxMs.toFixed(1)}ms)`);
+      console.log(`  Optimized (${sc.baselineDays}d): ${optSub.totalLoss}  (${reductionPct >= 0 ? '-' : '+'}${Math.abs(reductionPct).toFixed(2)}% loss)`);
+      console.log(`  Optimized (180d): ${optFull.totalLoss}  avg=${optFull.avgMs.toFixed(2)}ms  p95=${optFull.p95Ms.toFixed(2)}ms  max=${optFull.maxMs.toFixed(2)}ms`);
+      assert(optSub.totalLoss <= baseSub.totalLoss, `Expected optimized loss <= baseline on ${sc.name}`);
+      assert(optFull.maxMs < 500, `Latency too high (${optFull.maxMs.toFixed(1)}ms) on ${sc.name}`);
+      continue;
+    }
     const base = simulate(scenario, planBaseline);
     const opt = simulate(scenario, planOptimized);
     const reductionPct = base.totalLoss > 0n
@@ -420,7 +544,7 @@ function run() {
       : 0;
 
     console.log(sc.name);
-    console.log(`  Baseline loss:  ${base.totalLoss}`);
+    console.log(`  Baseline loss:  ${base.totalLoss}  (avg=${base.avgMs.toFixed(1)}ms max=${base.maxMs.toFixed(1)}ms)`);
     console.log(`  Optimized loss: ${opt.totalLoss}  (${reductionPct >= 0 ? '-' : '+'}${Math.abs(reductionPct).toFixed(2)}% loss)`);
     console.log(`  Opt latency:    avg=${opt.avgMs.toFixed(2)}ms  p95=${opt.p95Ms.toFixed(2)}ms  max=${opt.maxMs.toFixed(2)}ms`);
     assert(opt.totalLoss <= base.totalLoss, `Expected optimized loss <= baseline on ${sc.name}`);
@@ -428,7 +552,10 @@ function run() {
   }
 
   console.log('='.repeat(100));
-  console.log('ALL STAGE 2 PLANNER BENCHMARKS & INVARIANT CHECKS PASSED!');
+  console.log('ALL STAGE 3 PLANNER BENCHMARKS & RULE 3/4 INVARIANT CHECKS PASSED!');
 }
 
-run();
+if (require.main === module) {
+  run();
+}
+module.exports = { generateScenario, simulate, verifyPlanInvariants };

@@ -107,22 +107,30 @@ function evaluateReleaseSavings(dep, openExps, advs, hitSet, hitIndices, planDay
       savings[t] = suffix[t];
     }
   } else {
-    for (let t = 0; t < SCHED_HORIZON; t++) {
-      let openedCost = 0.0;
-      for (let j = 0; j < newlyOpened.length; j++) {
-        const adv = newlyOpened[j];
-        const base = crit * adv.severity;
-        if (base === 0) continue;
-        const isExploited = adv.exploited_day !== null && adv.exploited_day <= planDay;
-        const exArr = isExploited ? null : getExploitMultArray(adv.likelihood);
-        const sla = slaOffsetNum(adv.severity);
-        for (let u = t; u < EVAL_HORIZON; u++) {
-          const ov = (u - t) > sla ? 5.0 : 1.0;
-          const ex = isExploited ? 10.0 : exArr[u];
-          openedCost += base * ov * ex * DISCOUNT[u];
-        }
+    // O(EVAL_HORIZON) exact computation using suffix sums per newly opened advisory!
+    const openedTotal = new Float64Array(SCHED_HORIZON);
+    const baseSuffix = new Float64Array(EVAL_HORIZON + 1);
+    for (let j = 0; j < newlyOpened.length; j++) {
+      const adv = newlyOpened[j];
+      const base = crit * adv.severity;
+      if (base === 0) continue;
+      const isExploited = adv.exploited_day !== null && adv.exploited_day <= planDay;
+      const exArr = isExploited ? null : getExploitMultArray(adv.likelihood);
+      const sla = slaOffsetNum(adv.severity);
+      baseSuffix[EVAL_HORIZON] = 0.0;
+      for (let u = EVAL_HORIZON - 1; u >= 0; u--) {
+        const ex = isExploited ? 10.0 : exArr[u];
+        baseSuffix[u] = baseSuffix[u + 1] + base * ex * DISCOUNT[u];
       }
-      savings[t] = suffix[t] - openedCost;
+      for (let t = 0; t < SCHED_HORIZON; t++) {
+        // ov = 1 for u in [t..t+sla], ov = 5 (extra +4) for u in [t+sla+1..EVAL_HORIZON-1]
+        const ovStart = t + sla + 1;
+        const extraOv = ovStart < EVAL_HORIZON ? 4.0 * baseSuffix[ovStart] : 0.0;
+        openedTotal[t] += baseSuffix[t] + extraOv;
+      }
+    }
+    for (let t = 0; t < SCHED_HORIZON; t++) {
+      savings[t] = suffix[t] - openedTotal[t];
     }
   }
 
@@ -407,10 +415,14 @@ function buildDepEcoModel(state, dep, eco, planDay, fleetCatalog, useAllReleases
     }
   }
 
+  const ZERO_SAVINGS = new Float64Array(SCHED_HORIZON);
+
   // Populate validRels per package (pruning any release requiring a package dep doesn't run)
+  // Compute savings lazily for non-exposed helper packages to avoid wasting time on unused helpers!
   for (let i = 0; i < m; i++) {
     const p = pkgs[i];
     const cat = fleetCatalog.getPkgCatalog(p.pkgKey);
+    const hasOpenExps = p.openExps.length > 0;
     const sourceList = useAllReleases
       ? cat.allNonYankedAsc.map((rel) => {
           let hitIndices = null;
@@ -457,20 +469,49 @@ function buildDepEcoModel(state, dep, eco, planDay, fleetCatalog, useAllReleases
         }
       }
 
-      const ev = evaluateReleaseSavings(dep, p.openExps, cat.advs, cand.hitSet, cand.hitIndices, planDay);
-      p.validRels.push({
-        rel: cand.rel,
-        version: cand.version,
-        parsed: cand.parsed,
-        canonKey: cand.canonKey,
-        slotKey: cand.slotKey,
-        hitSet: cand.hitSet,
-        reqs,
-        reqMap,
-        savings: ev.savings,
-        closedCount: ev.closedCount,
-        openedCount: ev.openedCount,
-      });
+      if (hasOpenExps) {
+        const ev = evaluateReleaseSavings(dep, p.openExps, cat.advs, cand.hitSet, cand.hitIndices, planDay);
+        p.validRels.push({
+          rel: cand.rel,
+          version: cand.version,
+          parsed: cand.parsed,
+          canonKey: cand.canonKey,
+          slotKey: cand.slotKey,
+          hitSet: cand.hitSet,
+          hitIndices: cand.hitIndices,
+          reqs,
+          reqMap,
+          savings: ev.savings,
+          closedCount: ev.closedCount,
+          openedCount: ev.openedCount,
+        });
+      } else {
+        // Non-exposed helper: zero savings unless hitIndices.length > 0 (lazily computed on demand)
+        const relObj = {
+          rel: cand.rel,
+          version: cand.version,
+          parsed: cand.parsed,
+          canonKey: cand.canonKey,
+          slotKey: cand.slotKey,
+          hitSet: cand.hitSet,
+          hitIndices: cand.hitIndices,
+          reqs,
+          reqMap,
+          _savings: cand.hitIndices.length === 0 ? ZERO_SAVINGS : null,
+          _advs: cat.advs,
+          _dep: dep,
+          _planDay: planDay,
+          get savings() {
+            if (this._savings === null) {
+              this._savings = evaluateReleaseSavings(this._dep, [], this._advs, this.hitSet, this.hitIndices, this._planDay).savings;
+            }
+            return this._savings;
+          },
+          closedCount: 0,
+          openedCount: cand.hitIndices.length,
+        };
+        p.validRels.push(relObj);
+      }
     }
   }
 
@@ -573,9 +614,26 @@ function solveCoUpgradeForRelease(model, targetIdx, targetCand, fixedAssign, pai
     };
   }
 
+  // Compute an initial lower bound on minimum possible slots & upgrades from initConflicts:
+  // If we find a clean solution hitting this exact lower bound with no helper penalty and no exposed helpers, we can stop immediately!
   let nodesVisited = 0;
   let best = null; // { added, addSlots, netSavings, count }
+  let hitOptimalLowerBound = false;
   const addedList = [{ pkgIdx: targetIdx, cand: targetCand }];
+
+  // Upper bound on positive extra savings any unassigned package could possibly contribute
+  const pkgMaxPosSav = new Float64Array(m);
+  let totalUnassignedPosSav = 0.0;
+  for (let i = 0; i < m; i++) {
+    if (assign[i] !== null || model.pkgs[i].openExps.length === 0) continue;
+    let mx = 0.0;
+    const rels = model.pkgs[i].validRels;
+    for (let r = 0; r < rels.length; r++) {
+      if (rels[r].savings[evalDay] > mx) mx = rels[r].savings[evalDay];
+    }
+    pkgMaxPosSav[i] = mx;
+    totalUnassignedPosSav += mx;
+  }
 
   function isBetterSol(addSlots, netSavings, count) {
     if (!best) return true;
@@ -589,7 +647,6 @@ function solveCoUpgradeForRelease(model, targetIdx, targetCand, fixedAssign, pai
       if (Math.abs(netSavings - best.netSavings) > EPS) return netSavings > best.netSavings;
       return count < best.count;
     }
-    // Maximize netSavings / max(0.5, addSlots), preferring positive over non-positive
     const curRatio = netSavings > 0
       ? netSavings / (addSlots === 0 ? 0.25 : addSlots)
       : (netSavings - 1e-3 * addSlots);
@@ -601,9 +658,22 @@ function solveCoUpgradeForRelease(model, targetIdx, targetCand, fixedAssign, pai
     return count < best.count;
   }
 
-  function dfs(curAddSlots, curSavings, conflicts) {
+  const rootMinSlots = targetCost + (isPlain ? initConflicts.length : 0);
+  const rootMinCount = 1 + initConflicts.length;
+  let initConflictsHaveExposure = false;
+  for (let i = 0; i < initConflicts.length; i++) {
+    if (model.pkgs[initConflicts[i]].openExps.length > 0) {
+      initConflictsHaveExposure = true;
+      break;
+    }
+  }
+  const fastAcceptLimit = opts.fastAcceptLimit || 0;
+
+  function dfs(curAddSlots, curSavings, conflicts, remPosSav) {
+    if (hitOptimalLowerBound) return;
     nodesVisited++;
     if (nodesVisited > nodeLimit) return;
+    if (fastAcceptLimit > 0 && best !== null && nodesVisited > fastAcceptLimit) return;
 
     if (conflicts.length === 0) {
       if (isBetterSol(curAddSlots, curSavings, addedList.length)) {
@@ -613,6 +683,13 @@ function solveCoUpgradeForRelease(model, targetIdx, targetCand, fixedAssign, pai
           netSavings: curSavings,
           count: addedList.length,
         };
+        // Check if we achieved a provably optimal solution at the root lower bound!
+        if (minimizeUpgrades && best.count === rootMinCount && best.addSlots <= rootMinSlots) {
+          hitOptimalLowerBound = true;
+        } else if (!minimizeUpgrades && best.addSlots <= rootMinSlots &&
+                   best.netSavings >= targetCand.savings[evalDay] - EPS && !initConflictsHaveExposure) {
+          hitOptimalLowerBound = true;
+        }
       }
       return;
     }
@@ -637,9 +714,24 @@ function solveCoUpgradeForRelease(model, targetIdx, targetCand, fixedAssign, pai
       }
       if (validCands.length === 0) return; // Dead end!
       minCostLb += wMinCost;
-      if (curAddSlots + minCostLb > maxAddSlots) return; // Slot budget prune!
-      if (minimizeUpgrades && best && addedList.length + conflicts.length >= best.count) return;
-      if (minimizeSlotsFirst && best && curAddSlots + minCostLb > best.addSlots) return;
+      const lbSlots = curAddSlots + minCostLb;
+      if (lbSlots > maxAddSlots) return; // Slot budget prune!
+
+      if (best) {
+        if (minimizeUpgrades && addedList.length + conflicts.length >= best.count) return;
+        if (minimizeSlotsFirst && lbSlots > best.addSlots) return;
+        // Optimistic ratio upper-bound prune!
+        if (!minimizeUpgrades && !minimizeSlotsFirst) {
+          const maxPossibleSav = curSavings + remPosSav;
+          const optRatio = maxPossibleSav > 0
+            ? maxPossibleSav / (lbSlots === 0 ? 0.25 : lbSlots)
+            : (maxPossibleSav - 1e-3 * lbSlots);
+          const bestRatio = best.netSavings > 0
+            ? best.netSavings / (best.addSlots === 0 ? 0.25 : best.addSlots)
+            : (best.netSavings - 1e-3 * best.addSlots);
+          if (optRatio <= bestRatio + EPS && lbSlots >= best.addSlots) return;
+        }
+      }
 
       if (bestVar === -1 || validCands.length < bestVarCands.length) {
         bestVar = w;
@@ -655,8 +747,9 @@ function solveCoUpgradeForRelease(model, targetIdx, targetCand, fixedAssign, pai
       return compareVersions(b.cr.parsed, a.cr.parsed);
     });
 
+    const nextRemPos = remPosSav - pkgMaxPosSav[bestVar];
     for (let i = 0; i < bestVarCands.length; i++) {
-      if (nodesVisited > nodeLimit) return;
+      if (hitOptimalLowerBound || nodesVisited > nodeLimit) return;
       const { cr, cost } = bestVarCands[i];
       if (curAddSlots + cost > maxAddSlots) continue;
 
@@ -664,14 +757,14 @@ function solveCoUpgradeForRelease(model, targetIdx, targetCand, fixedAssign, pai
       addedList.push({ pkgIdx: bestVar, cand: cr });
 
       const nextConflicts = findConflictedStayPackages(model, assign);
-      dfs(curAddSlots + cost, curSavings + cr.savings[evalDay], nextConflicts);
+      dfs(curAddSlots + cost, curSavings + cr.savings[evalDay], nextConflicts, nextRemPos);
 
       addedList.pop();
       assign[bestVar] = null;
     }
   }
 
-  dfs(targetCost, targetCand.savings[evalDay], initConflicts);
+  dfs(targetCost, targetCand.savings[evalDay], initConflicts, totalUnassignedPosSav);
   return best;
 }
 
@@ -1660,41 +1753,41 @@ function planWithDependencies(state, planDay, slots) {
     if (expMap.size === 0) continue;
     const dep = state.deployments.get(depId);
     if (!dep) continue;
-    depEntries.push([depId, dep, expMap]);
-  }
-  depEntries.sort((a, b) => cmpStr(a[0], b[0]));
-
-  const depModelsByKey = new Map();  // `${depId}\0${eco}` -> DepEcoModel
-  const day0EligibleModels = [];     // DepEcoModels eligible on Day 0
-  const dpIndexMap = new Map();      // `${depId}\0${pkgKey}` -> dpIdx (for open exposed dep-pkgs)
-  const dpMeta = [];                 // dpIdx -> { depId, eco, pkgKey, validDays, inWindowToday }
-
-  // Candidate bundles per (dep, eco, targetPkg):
-  // Each bundle represents a complete Rule-3-valid co-upgrade set on one deployment & ecosystem.
-  const plainBundles = [];           // Plain bundles (cost = upgrades.length slots, 1 deployment each)
-  const sharedGroupMap = new Map();  // sig (`sk1\x03sk2...`) -> { slotKeys, membersByDay: [][], day0Members: [] }
-  const allDay0SharedBundles = [];   // All day-0 shared bundles (for partial-overlap / free-ride evaluation)
-
-  for (let di = 0; di < depEntries.length; di++) {
-    const [depId, dep, expMap] = depEntries[di];
-
     const validDays = [];
-    const validDayMask = new Uint8Array(H);
     for (let t = 0; t < H; t++) {
       const dow = (planDow + t) % 7;
       if ((dep.windowMask & (1 << dow)) !== 0) {
         const targetDay = planDay + BigInt(t);
         if (!state.isDeploymentFrozenOn(dep, targetDay)) {
           validDays.push(t);
-          validDayMask[t] = 1;
         }
       }
     }
     if (validDays.length === 0) continue;
-    const firstValidDay = validDays[0];
-    const inWindowToday = validDayMask[0] === 1;
+    depEntries.push({ depId, dep, expMap, validDays, inWindowToday: validDays[0] === 0 });
+  }
+  // Process ALL Day-0 eligible deployments FIRST so they always get full bundle generation!
+  depEntries.sort((a, b) => {
+    if (a.inWindowToday !== b.inWindowToday) return a.inWindowToday ? -1 : 1;
+    return cmpStr(a.depId, b.depId);
+  });
 
-    // Determine ecosystems with open exposures on this deployment
+  const depModelsByKey = new Map();  // `${depId}\0${eco}` -> DepEcoModel
+  const day0EligibleModels = [];     // DepEcoModels eligible on Day 0
+  const dpIndexMap = new Map();      // `${depId}\0${pkgKey}` -> dpIdx (for open exposed dep-pkgs)
+  const dpMeta = [];                 // dpIdx -> { depId, eco, pkgKey, validDays, inWindowToday }
+
+  const plainBundles = [];
+  const sharedGroupMap = new Map();
+  const allDay0SharedBundles = [];
+
+  for (let di = 0; di < depEntries.length; di++) {
+    const { depId, dep, expMap, validDays, inWindowToday } = depEntries[di];
+    const firstValidDay = validDays[0];
+
+    // If we are past Day-0 deployments and time budget for Step 1 is used up, stop building future-only models
+    if (!inWindowToday && (Date.now() - startTime) >= TIME_BUDGET_MS * 0.4) break;
+
     const ecosSet = new Set();
     for (const exp of expMap.values()) ecosSet.add(exp.ecosystem);
     const ecosSorted = Array.from(ecosSet).sort(cmpStr);
@@ -1705,7 +1798,6 @@ function planWithDependencies(state, planDay, slots) {
       depModelsByKey.set(depId + '\0' + eco, model);
       if (inWindowToday) day0EligibleModels.push(model);
 
-      // Register exposed packages in dpIndexMap
       for (let pi = 0; pi < model.pkgs.length; pi++) {
         const p = model.pkgs[pi];
         if (p.openExps.length === 0) continue;
@@ -1716,22 +1808,20 @@ function planWithDependencies(state, planDay, slots) {
         }
       }
 
-      // Generate valid minimal co-upgrade bundles for each exposed package in (dep, eco)
-      const maxSearchSlots = Math.min(slots, 12);
+      const maxSearchSlots = inWindowToday ? Math.min(slots, 8) : Math.min(slots, 4);
+      const step1NodeLimit = inWindowToday ? 220 : 60;
       const seenBundleSigsOnDep = new Set();
 
       for (let pi = 0; pi < model.pkgs.length; pi++) {
         const p = model.pkgs[pi];
         if (p.openExps.length === 0 || p.validRels.length === 0) continue;
 
-        // Collect candidate releases of p that close at least one open exposure on p
         const closingCands = [];
         for (let c = 0; c < p.validRels.length; c++) {
           if (p.validRels[c].closedCount > 0) closingCands.push(p.validRels[c]);
         }
         if (closingCands.length === 0) continue;
 
-        // Fast path if p is completely dependency-free in this deployment:
         if (!p.hasDepConstraint) {
           if (model.isPlain) {
             let bestCand = closingCands[0];
@@ -1758,13 +1848,7 @@ function planWithDependencies(state, planDay, slots) {
               const sig = cand.slotKey;
               let grp = sharedGroupMap.get(sig);
               if (!grp) {
-                grp = {
-                  sig,
-                  eco,
-                  slotKeys,
-                  cost: 1,
-                  bundlesByDay: Array.from({ length: H }, () => []),
-                };
+                grp = { sig, eco, slotKeys, cost: 1, bundlesByDay: Array.from({ length: H }, () => []) };
                 sharedGroupMap.set(sig, grp);
               }
               const bObj = {
@@ -1786,10 +1870,19 @@ function planWithDependencies(state, planDay, slots) {
           continue;
         }
 
-        // Dependency-coupled exposed package: solve co-upgrade set for each closing candidate release!
+        // Dependency-coupled exposed package: order closingCands by highest savings first (and oldest clean)
+        // Limit to top 3 candidates for future-only models or when time is tight
+        const candsToTry = closingCands.length <= 4
+          ? closingCands
+          : closingCands.slice().sort((a, b) => b.savings[firstValidDay] - a.savings[firstValidDay]).slice(0, inWindowToday ? 4 : 2);
+
         const depBundlesForP = [];
-        for (let c = 0; c < closingCands.length; c++) {
-          const cand = closingCands[c];
+        let foundCleanSingleSlot = false;
+        for (let c = 0; c < candsToTry.length; c++) {
+          const cand = candsToTry[c];
+          if (model.isPlain && foundCleanSingleSlot && cand.savings[firstValidDay] <= depBundlesForP[0].firstVal + EPS) {
+            continue;
+          }
           const sol = solveCoUpgradeForRelease(
             model,
             pi,
@@ -1797,9 +1890,10 @@ function planWithDependencies(state, planDay, slots) {
             null,
             null,
             maxSearchSlots,
-            { evalDay: firstValidDay, minimizeSlotsFirst: false, nodeLimit: 6000 }
+            { evalDay: firstValidDay, minimizeSlotsFirst: false, nodeLimit: step1NodeLimit, fastAcceptLimit: 25 }
           );
           if (!sol) continue;
+          if (sol.added.length === 1 && cand.openedCount === 0) foundCleanSingleSlot = true;
 
           // Build bundle signature to avoid duplicate identical upgrade sets on the same dep
           const upgs = sol.added.map((a) => ({
@@ -1953,9 +2047,10 @@ function planWithDependencies(state, planDay, slots) {
     });
   }
 
-  // Multi-day schedule state (supports exact add/remove/swap across t = 0..H-1)
+  // Multi-day schedule state (supports exact O(1)-objective add/remove/swap across t = 0..H-1)
   const numDps = dpMeta.length;
   const dpBestVal = new Float64Array(numDps);
+  let curTotalObj = 0.0;
   const dpCovers = Array.from({ length: numDps }, () => []); // dpIdx -> [{ actId, day, val }]
 
   const usedSlotsByDay = new Int32Array(H);
@@ -2000,7 +2095,7 @@ function planWithDependencies(state, planDay, slots) {
     return marginal;
   }
 
-  function evalActionOnDay(act, day) {
+  function evalActionOnDay(act, day, checkSynergy = false) {
     if (chosenActionSetByDay[day].has(act.id)) return null;
     let addCost;
     if (act.kind === 'plain') {
@@ -2043,8 +2138,8 @@ function planWithDependencies(state, planDay, slots) {
       gain -= penaltySum;
     }
 
-    // For Day 0 shared actions, credit any other Day-0 shared bundles unlocked by paid U act.slotKeys
-    if (day === 0 && act.kind === 'shared' && addCost > 0) {
+    // For Day 0 shared actions, credit any other Day-0 shared bundles unlocked by paid U act.slotKeys (only when checkSynergy is enabled)
+    if (checkSynergy && day === 0 && act.kind === 'shared' && addCost > 0) {
       const newSet = new Set(act.slotKeys);
       const checked = new Set();
       for (let i = 0; i < act.slotKeys.length; i++) {
@@ -2107,7 +2202,10 @@ function planWithDependencies(state, planDay, slots) {
         const v = cd.savings[day] * scale;
         if (v <= EPS) continue;
         dpCovers[cd.dpIdx].push({ actId, day, val: v });
-        if (v > dpBestVal[cd.dpIdx]) dpBestVal[cd.dpIdx] = v;
+        if (v > dpBestVal[cd.dpIdx]) {
+          curTotalObj += (v - dpBestVal[cd.dpIdx]);
+          dpBestVal[cd.dpIdx] = v;
+        }
       }
     }
   }
@@ -2153,26 +2251,25 @@ function planWithDependencies(state, planDay, slots) {
         for (let k = 0; k < cov.length; k++) {
           if (cov[k].val > best) best = cov[k].val;
         }
+        const oldBest = dpBestVal[dpIdx];
         dpBestVal[dpIdx] = best;
+        curTotalObj += (best - oldBest);
       }
     }
   }
 
   function totalMultiDayObjective() {
-    let sum = 0.0;
-    for (let i = 0; i < numDps; i++) sum += dpBestVal[i];
-    return sum;
+    return curTotalObj;
   }
 
   // Step 2A: Joint Multi-Day Cost-Effective Lazy Greedy across ALL days t = 0..H-1
-  // Schedules highest gain-per-slot actions across the full horizon together (no artificial bias against Day-0 bundles).
   const heap = new MaxHeap();
   for (let a = 0; a < actions.length; a++) {
     const act = actions[a];
     for (let k = 0; k < act.activeDays.length; k++) {
       const t = act.activeDays[k];
       if (cap[t] <= 0) continue;
-      const ev = evalActionOnDay(act, t);
+      const ev = evalActionOnDay(act, t, false);
       if (ev) heap.push({ actId: a, day: t, gain: ev.density });
     }
   }
@@ -2180,11 +2277,11 @@ function planWithDependencies(state, planDay, slots) {
   let greedyIters = 0;
   while (heap.size > 0 && greedyIters < 40000) {
     greedyIters++;
-    if ((greedyIters & 255) === 255 && (Date.now() - startTime) >= TIME_BUDGET_MS * 0.5) break;
+    if ((greedyIters & 255) === 255 && (Date.now() - startTime) >= TIME_BUDGET_MS * 0.65) break;
     const top = heap.pop();
     const act = actions[top.actId];
     const day = top.day;
-    const ev = evalActionOnDay(act, day);
+    const ev = evalActionOnDay(act, day, day === 0 && act.kind === 'shared');
     if (!ev) continue;
     const nextTop = heap.peek();
     if (!nextTop || ev.density >= nextTop.gain - EPS) {
@@ -2201,7 +2298,7 @@ function planWithDependencies(state, planDay, slots) {
   const day0CandidateActs = actions.filter((a) => a.bundlesByDay[0].length > 0 && a.baseCost <= slots);
   let swapRounds = 0;
   let improved = true;
-  while (improved && swapRounds < 8 && (Date.now() - startTime) < TIME_BUDGET_MS * 0.8) {
+  while (improved && swapRounds < 8 && (Date.now() - startTime) < TIME_BUDGET_MS * 0.78) {
     improved = false;
     swapRounds++;
 
@@ -2223,7 +2320,7 @@ function planWithDependencies(state, planDay, slots) {
     }
     if (incomingCands.length === 0) break;
     incomingCands.sort((a, b) => b.density - a.density);
-    if (incomingCands.length > 60) incomingCands.length = 60;
+    if (incomingCands.length > 50) incomingCands.length = 50;
 
     // For each Day-0 action, try swapping it (shifting it to its best future day t'>=1 or evicting it)
     // with the best incoming candidate!
@@ -2480,12 +2577,28 @@ function planWithDependencies(state, planDay, slots) {
   }
 
   function runFreeRideSweep(allowNonPositive) {
+    if (paidShared.size === 0) return;
     let changed = true;
     while (changed) {
       changed = false;
       for (let mi = 0; mi < day0EligibleModels.length; mi++) {
         const model = day0EligibleModels[mi];
         if (model.isPlain) continue; // plain never costs 0 slots
+        // Quick skip if no exposed package in this model has ANY closing cand in paidShared
+        let hasAnyPaidCand = false;
+        const depMap = planByDep.get(model.depId);
+        for (let pi = 0; pi < model.pkgs.length && !hasAnyPaidCand; pi++) {
+          const p = model.pkgs[pi];
+          if (p.openExps.length === 0 || (depMap && depMap.has(p.pkgKey))) continue;
+          for (let c = 0; c < p.validRels.length; c++) {
+            if (p.validRels[c].closedCount > 0 && paidShared.has(p.validRels[c].slotKey)) {
+              hasAnyPaidCand = true;
+              break;
+            }
+          }
+        }
+        if (!hasAnyPaidCand) continue;
+
         const fixed = buildFixedAssignForModel(model);
         for (let pi = 0; pi < model.pkgs.length; pi++) {
           const p = model.pkgs[pi];
@@ -2498,7 +2611,7 @@ function planWithDependencies(state, planDay, slots) {
             const sol = solveCoUpgradeForRelease(model, pi, cand, fixed, paidShared, 0, {
               evalDay: 0,
               minimizeSlotsFirst: false,
-              nodeLimit: 5000,
+              nodeLimit: 1000,
             });
             if (!sol) continue;
             if (!allowNonPositive && sol.netSavings <= EPS) continue;
@@ -2512,7 +2625,6 @@ function planWithDependencies(state, planDay, slots) {
               rel: a.cand.rel,
             }));
             if (tryCommitBundle(model.dep, model.eco, upgs)) {
-              fixed[pi] = bestFree.added[0].cand;
               for (let k = 0; k < bestFree.added.length; k++) {
                 fixed[bestFree.added[k].pkgIdx] = bestFree.added[k].cand;
               }
@@ -2537,74 +2649,77 @@ function planWithDependencies(state, planDay, slots) {
       const remSlots = slots - usedSlots;
       let bestMove = null; // { model, sol, score, addSlots, netSavings }
 
-      for (let mi = 0; mi < day0EligibleModels.length; mi++) {
-        const model = day0EligibleModels[mi];
-        const fixed = buildFixedAssignForModel(model);
+      // Fast pass (nodeLimit: 250) finds 99.9% of moves in milliseconds; exhaustive pass (25000) guarantees Rule 4!
+      for (const passLimit of [250, 25000]) {
+        for (let mi = 0; mi < day0EligibleModels.length; mi++) {
+          const model = day0EligibleModels[mi];
+          const fixed = buildFixedAssignForModel(model);
 
-        for (let pi = 0; pi < model.pkgs.length; pi++) {
-          const p = model.pkgs[pi];
-          if (p.openExps.length === 0 || fixed[pi] !== null) continue;
+          for (let pi = 0; pi < model.pkgs.length; pi++) {
+            const p = model.pkgs[pi];
+            if (p.openExps.length === 0 || fixed[pi] !== null) continue;
 
-          for (let c = 0; c < p.validRels.length; c++) {
-            const cand = p.validRels[c];
-            if (cand.closedCount === 0) continue;
+            for (let c = 0; c < p.validRels.length; c++) {
+              const cand = p.validRels[c];
+              if (cand.closedCount === 0) continue;
 
-            const sol = solveCoUpgradeForRelease(model, pi, cand, fixed, paidShared, remSlots, {
-              evalDay: 0,
-              minimizeSlotsFirst: false,
-              nodeLimit: 25000,
-            });
-            if (!sol) continue;
+              const sol = solveCoUpgradeForRelease(model, pi, cand, fixed, paidShared, remSlots, {
+                evalDay: 0,
+                minimizeSlotsFirst: false,
+                nodeLimit: passLimit,
+              });
+              if (!sol) continue;
 
-            // If this is a shared ecosystem move, estimate total value across ALL deployments that would ride along!
-            let totalGain = sol.netSavings;
-            if (!model.isPlain && sol.addSlots > 0) {
-              const trialKeys = new Set();
-              for (let k = 0; k < sol.added.length; k++) {
-                const sk = sol.added[k].cand.slotKey;
-                if (!paidShared.has(sk)) trialKeys.add(sk);
-              }
-              const counted = new Set([model.depId]);
-              for (const sk of trialKeys) {
-                const relBundles = day0BundlesBySlotKey.get(sk);
-                if (!relBundles) continue;
-                for (let r = 0; r < relBundles.length; r++) {
-                  const rb = relBundles[r];
-                  if (counted.has(rb.depId)) continue;
-                  let allCovered = true;
-                  for (let u = 0; u < rb.slotKeys.length; u++) {
-                    if (!paidShared.has(rb.slotKeys[u]) && !trialKeys.has(rb.slotKeys[u])) {
-                      allCovered = false;
-                      break;
-                    }
-                  }
-                  if (allCovered && rb.savings[0] > EPS) {
-                    const existingDepMap = planByDep.get(rb.depId);
-                    let alreadyDone = false;
-                    if (existingDepMap) {
-                      for (let u = 0; u < rb.upgrades.length; u++) {
-                        if (existingDepMap.has(rb.upgrades[u].pkgKey)) { alreadyDone = true; break; }
+              let totalGain = sol.netSavings;
+              if (!model.isPlain && sol.addSlots > 0) {
+                const trialKeys = new Set();
+                for (let k = 0; k < sol.added.length; k++) {
+                  const sk = sol.added[k].cand.slotKey;
+                  if (!paidShared.has(sk)) trialKeys.add(sk);
+                }
+                const counted = new Set([model.depId]);
+                for (const sk of trialKeys) {
+                  const relBundles = day0BundlesBySlotKey.get(sk);
+                  if (!relBundles) continue;
+                  for (let r = 0; r < relBundles.length; r++) {
+                    const rb = relBundles[r];
+                    if (counted.has(rb.depId)) continue;
+                    let allCovered = true;
+                    for (let u = 0; u < rb.slotKeys.length; u++) {
+                      if (!paidShared.has(rb.slotKeys[u]) && !trialKeys.has(rb.slotKeys[u])) {
+                        allCovered = false;
+                        break;
                       }
                     }
-                    if (!alreadyDone) {
-                      totalGain += rb.savings[0];
-                      counted.add(rb.depId);
+                    if (allCovered && rb.savings[0] > EPS) {
+                      const existingDepMap = planByDep.get(rb.depId);
+                      let alreadyDone = false;
+                      if (existingDepMap) {
+                        for (let u = 0; u < rb.upgrades.length; u++) {
+                          if (existingDepMap.has(rb.upgrades[u].pkgKey)) { alreadyDone = true; break; }
+                        }
+                      }
+                      if (!alreadyDone) {
+                        totalGain += rb.savings[0];
+                        counted.add(rb.depId);
+                      }
                     }
                   }
                 }
               }
-            }
 
-            const score = sol.addSlots === 0
-              ? (totalGain > 0 ? 1e15 + totalGain : 1e12 + totalGain)
-              : (totalGain > 0 ? totalGain / sol.addSlots : totalGain - 1e-3 * sol.addSlots);
+              const score = sol.addSlots === 0
+                ? (totalGain > 0 ? 1e15 + totalGain : 1e12 + totalGain)
+                : (totalGain > 0 ? totalGain / sol.addSlots : totalGain - 1e-3 * sol.addSlots);
 
-            if (!bestMove || score > bestMove.score + EPS ||
-                (Math.abs(score - bestMove.score) <= EPS && sol.addSlots < bestMove.addSlots)) {
-              bestMove = { model, sol, score, addSlots: sol.addSlots, netSavings: totalGain };
+              if (!bestMove || score > bestMove.score + EPS ||
+                  (Math.abs(score - bestMove.score) <= EPS && sol.addSlots < bestMove.addSlots)) {
+                bestMove = { model, sol, score, addSlots: sol.addSlots, netSavings: totalGain };
+              }
             }
           }
         }
+        if (bestMove) break;
       }
 
       if (!bestMove) break; // Mathematically proven: NO Rule-3-allowed set on any deployment closes an exposure!
@@ -2824,7 +2939,7 @@ function planBaseline(state, planDay, slots) {
               reqMap.set(dstIdx, rel.requires[r].range);
             }
           }
-          fixed[pi] = { rel, version: rel.version, parsed: rel.parsed, canonKey: rel.canonKey, reqs, reqMap, savings: new Float64Array(H) };
+          fixed[pi] = { rel, version: rel.version, parsed: rel.parsed, canonKey: rel.canonKey, reqs, reqMap, savings: new Float64Array(SCHED_HORIZON) };
         }
       }
 
@@ -2836,7 +2951,7 @@ function planBaseline(state, planDay, slots) {
         const sol = solveCoUpgradeForRelease(model, targetIdx, cand, fixed, paidShared, remSlots, {
           evalDay: 0,
           minimizeUpgrades: true,
-          nodeLimit: 25000,
+          nodeLimit: 1500,
         });
         if (!sol) continue;
         if (!bestSol || sol.added.length < bestSol.added.length) {

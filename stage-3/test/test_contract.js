@@ -101,7 +101,7 @@ async function run() {
       body: { package: 'libz', version: '1.0.0', day: 0 },
     });
     assert.strictEqual(res.status, 201);
-    assert.deepStrictEqual(res.json.release, { ecosystem: 'plain', package: 'libz', version: '1.0.0', day: 0n });
+    assert.deepStrictEqual(res.json.release, { ecosystem: 'plain', package: 'libz', version: '1.0.0', day: 0n, requires: [] });
 
     res = await req(port, 'POST', '/releases', {
       token: 'tok-feed', idemKey: 'rel-plain-2',
