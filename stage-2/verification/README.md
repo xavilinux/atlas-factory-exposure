@@ -14,6 +14,6 @@ EXPOSURE_URL=http://127.0.0.1:8080 node test_stage2_core.js
 ## Suites
 
 - `test_stage2_core.js`: Check-order contract, ecosystems (`plain`, `wren`, `heron`, `crane`), version syntax/ordering/equivalence/text-preservation, yanks, freezes, and multi-ecosystem slot sharing (Rules 3 & 4).
-- `test_stage2_adverse_durability_upgrade.js` *(next milestone)*: Cumulative Stage 1 contract, token rotation + idempotency replay across rotation and 4xx errors, 50-concurrent load, ungraceful crash/restart durability, and Stage 1 export -> Stage 2 import upgrade.
-- `test_dashboard.py` *(next milestone)*: `GET /dashboard` self-containment and headless browser DOM/interaction verification for all required `data-testid` elements.
-- `test_planner_quality.js` *(next milestone)*: Independent Stage 2 starting-policy reference + hard-invariant checker and multi-scenario quarter-loss comparison & scale latency checks.
+- `test_stage2_adverse_durability_upgrade.js`: Cumulative Stage 1 contract, token rotation + idempotency replay across rotation and 4xx errors, 50-concurrent load, ungraceful crash/restart durability, and Stage 1 export -> Stage 2 import upgrade.
+- `test_dashboard.py`: `GET /dashboard` self-containment and headless browser DOM/interaction verification for all required `data-testid` elements (`python test_dashboard.py`).
+- `test_planner_quality.js`: Independent Stage 2 starting-policy reference + hard-invariant checker and multi-scenario quarter-loss comparison & scale latency checks.
