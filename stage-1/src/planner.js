@@ -2,13 +2,19 @@
 
 const { compareVersionTuples, versionInRanges } = require('./validate');
 
-const SCHED_HORIZON = 28; // 4 full weeks (exact multiple of 7)
-const EVAL_HORIZON = 60;  // 60-day evaluation window avoids horizon boundary bias
+const SCHED_HORIZON = 21; // 3 full weeks (exact multiple of 7)
+const EVAL_HORIZON = 42;  // 42-day discounted evaluation window avoids boundary bias
 const EXPLOIT_REF_DAYS = 90;
+const DISCOUNT_GAMMA = 0.94;
 const MAX_OPTIMIZER_ITEMS = 1500;
 const MAX_CYCLES = 600;
 const TIME_BUDGET_MS = 120;
 const EPS = 1e-6;
+
+const DISCOUNT = new Float64Array(EVAL_HORIZON);
+for (let u = 0; u < EVAL_HORIZON; u++) {
+  DISCOUNT[u] = Math.pow(DISCOUNT_GAMMA, u);
+}
 
 function slaOffsetNum(severity) {
   if (severity >= 90) return 7;
@@ -166,7 +172,7 @@ function evaluateCandidate(dep, openExps, advs, cand, planDay) {
     for (let u = 0; u < EVAL_HORIZON; u++) {
       const ov = u > fixDiff ? 5.0 : 1.0;
       const ex = isExploited ? 10.0 : exArr[u];
-      closedRate[u] += base * ov * ex;
+      closedRate[u] += base * ov * ex * DISCOUNT[u];
     }
   }
 
@@ -195,7 +201,7 @@ function evaluateCandidate(dep, openExps, advs, cand, planDay) {
         for (let u = t; u < EVAL_HORIZON; u++) {
           const ov = (u - t) > sla ? 5.0 : 1.0;
           const ex = isExploited ? 10.0 : exArr[u];
-          openedCost += base * ov * ex;
+          openedCost += base * ov * ex * DISCOUNT[u];
         }
       }
       savings[t] = suffix[t] - openedCost;
