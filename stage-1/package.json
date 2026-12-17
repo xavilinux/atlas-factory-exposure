@@ -1,0 +1,10 @@
+{
+  "name": "exposure-stage-1",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Exposure Stage 1 HTTP service",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js"
+  }
+}
