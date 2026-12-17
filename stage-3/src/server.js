@@ -16,6 +16,7 @@ const {
   validateChangeBody,
   validatePlanBody,
   validateIdempotencyKeyHeader,
+  validateAsOfParam,
   validateExposuresQuery,
 } = require('./validate');
 const { State, errorJson } = require('./state');
@@ -362,8 +363,9 @@ function createApp(dataDir) {
           if (!dep || (caller.role === 'team' && dep.team_id !== caller.teamId)) {
             throw new HttpError(404, 'not_found', 'Deployment not found');
           }
+          const asOf = validateAsOfParam(urlObj.searchParams, state.minAsOfDay, state.highestDay);
           readLsn = storage.currentLsn();
-          bodyJson = stringifyJson({ deployment: state.formatDeployment(dep) });
+          bodyJson = stringifyJson({ deployment: state.formatDeploymentAt(dep, asOf) });
           break;
         }
 
@@ -385,7 +387,7 @@ function createApp(dataDir) {
         }
 
         case 'GET_EXPOSURES': {
-          const query = validateExposuresQuery(urlObj.searchParams);
+          const query = validateExposuresQuery(urlObj.searchParams, state.minAsOfDay, state.highestDay);
           readLsn = storage.currentLsn();
           bodyJson = state.handleGetExposures(caller, query);
           break;
@@ -404,8 +406,9 @@ function createApp(dataDir) {
         }
 
         case 'GET_SUMMARY': {
+          const asOf = validateAsOfParam(urlObj.searchParams, state.minAsOfDay, state.highestDay);
           readLsn = storage.currentLsn();
-          bodyJson = state.handleGetSummary();
+          bodyJson = state.handleGetSummary(asOf);
           break;
         }
 
@@ -531,7 +534,7 @@ if (require.main === module) {
   const dataDir = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
   const app = createApp(dataDir);
   app.server.listen(port, '0.0.0.0', () => {
-    process.stdout.write(`Exposure Stage 2 listening on 0.0.0.0:${port} (data: ${dataDir})\n`);
+    process.stdout.write(`Exposure Stage 3 listening on 0.0.0.0:${port} (data: ${dataDir})\n`);
   });
 
   function shutdown() {

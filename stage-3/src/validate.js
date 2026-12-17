@@ -117,10 +117,11 @@ function validateWindows(v, fieldName = 'windows') {
 
 const RANGE_KEYS = new Set(['introduced', 'fixed']);
 
-function validateRange(ecosystem, r, idx) {
-  assertAllowedKeys(r, RANGE_KEYS, `ranges[${idx}]`);
+function validateRange(ecosystem, r, label) {
+  const ctx = typeof label === 'number' ? `ranges[${label}]` : String(label);
+  assertAllowedKeys(r, RANGE_KEYS, ctx);
   if (!hasKey(r, 'introduced') || !hasKey(r, 'fixed')) {
-    failValidation(`ranges[${idx}] must contain both 'introduced' and 'fixed'`);
+    failValidation(`${ctx} must contain both 'introduced' and 'fixed'`);
   }
   const intro = r.introduced;
   const fixed = r.fixed;
@@ -128,18 +129,50 @@ function validateRange(ecosystem, r, idx) {
   let fixedParsed = null;
   if (intro !== null) {
     introParsed = parseVersion(ecosystem, intro);
-    if (!introParsed) failValidation(`Invalid 'introduced' version in ranges[${idx}]`);
+    if (!introParsed) failValidation(`Invalid 'introduced' version in ${ctx}`);
   }
   if (fixed !== null) {
     fixedParsed = parseVersion(ecosystem, fixed);
-    if (!fixedParsed) failValidation(`Invalid 'fixed' version in ranges[${idx}]`);
+    if (!fixedParsed) failValidation(`Invalid 'fixed' version in ${ctx}`);
   }
   if (introParsed !== null && fixedParsed !== null) {
     if (compareVersions(introParsed, fixedParsed) >= 0) {
-      failValidation(`'introduced' must be older than 'fixed' in ranges[${idx}]`);
+      failValidation(`'introduced' must be older than 'fixed' in ${ctx}`);
     }
   }
   return { introduced: intro, fixed: fixed, introParsed, fixedParsed };
+}
+
+const REQUIREMENT_KEYS = new Set(['package', 'range']);
+
+function validateRequires(ecosystem, ownPkg, rawRequires, context = 'requires') {
+  if (!Array.isArray(rawRequires) || rawRequires.length > 10) {
+    failValidation(`'${context}' must be a list of at most 10 requirements`);
+  }
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < rawRequires.length; i++) {
+    const item = rawRequires[i];
+    const itemCtx = `${context}[${i}]`;
+    assertAllowedKeys(item, REQUIREMENT_KEYS, itemCtx);
+    if (!hasKey(item, 'package') || !hasKey(item, 'range')) {
+      failValidation(`${itemCtx} must contain both 'package' and 'range'`);
+    }
+    const reqPkg = validatePackageName(item.package, `${itemCtx}.package`);
+    if (reqPkg === ownPkg) {
+      failValidation(`${itemCtx}.package cannot name the release's own package '${ownPkg}'`);
+    }
+    if (seen.has(reqPkg)) {
+      failValidation(`Duplicate required package '${reqPkg}' in ${context}`);
+    }
+    seen.add(reqPkg);
+    const range = validateRange(ecosystem, item.range, `${itemCtx}.range`);
+    out.push({
+      package: reqPkg,
+      range,
+    });
+  }
+  return out;
 }
 
 // Endpoint body validators
@@ -234,7 +267,7 @@ function validateTokenBody(body) {
   return { team_id: teamId, token, day };
 }
 
-const RELEASE_KEYS = new Set(['ecosystem', 'package', 'version', 'day']);
+const RELEASE_KEYS = new Set(['ecosystem', 'package', 'version', 'day', 'requires']);
 
 function validateReleaseBody(body) {
   assertAllowedKeys(body, RELEASE_KEYS, 'release body');
@@ -245,7 +278,10 @@ function validateReleaseBody(body) {
   const pkg = validatePackageName(body.package, 'package');
   const { version, parsed } = validateVersion(ecosystem, body.version, 'version');
   const day = validateDay(body.day, 'day');
-  return { ecosystem, package: pkg, version, parsed, day };
+  const requires = hasKey(body, 'requires')
+    ? validateRequires(ecosystem, pkg, body.requires, 'requires')
+    : [];
+  return { ecosystem, package: pkg, version, parsed, day, requires };
 }
 
 const YANK_KEYS = new Set(['ecosystem', 'package', 'version', 'day']);
@@ -406,17 +442,29 @@ function validateIdempotencyKeyHeader(req) {
   return trimmed;
 }
 
-function validateExposuresQuery(searchParams) {
+function validateAsOfParam(searchParams, minAsOfDay, highestDay) {
+  const asOfVals = searchParams.getAll('as_of');
+  if (asOfVals.length === 0) return null;
+  if (asOfVals.length > 1) failValidation(`Duplicate 'as_of' query parameter`);
+  const rawAsOf = asOfVals[0];
+  if (!/^(?:0|[1-9][0-9]*)$/.test(rawAsOf)) {
+    failValidation(`'as_of' must be a non-negative integer`);
+  }
+  const asOf = BigInt(rawAsOf);
+  if (asOf < minAsOfDay || asOf > highestDay) {
+    failValidation(`'as_of' must be between ${minAsOfDay} and ${highestDay}`);
+  }
+  return asOf;
+}
+
+function validateExposuresQuery(searchParams, minAsOfDay, highestDay) {
   const limitVals = searchParams.getAll('limit');
   const afterVals = searchParams.getAll('after');
   const depVals = searchParams.getAll('deployment_id');
   const ecoVals = searchParams.getAll('ecosystem');
 
+  // Check limit first
   if (limitVals.length > 1) failValidation(`Duplicate 'limit' query parameter`);
-  if (afterVals.length > 1) failValidation(`Duplicate 'after' query parameter`);
-  if (depVals.length > 1) failValidation(`Duplicate 'deployment_id' query parameter`);
-  if (ecoVals.length > 1) failValidation(`Duplicate 'ecosystem' query parameter`);
-
   let limit = 100;
   if (limitVals.length === 1) {
     const rawLimit = limitVals[0];
@@ -429,6 +477,8 @@ function validateExposuresQuery(searchParams) {
     }
   }
 
+  // Check after second
+  if (afterVals.length > 1) failValidation(`Duplicate 'after' query parameter`);
   let after = null;
   if (afterVals.length === 1) {
     const rawAfter = afterVals[0];
@@ -439,17 +489,23 @@ function validateExposuresQuery(searchParams) {
     after = { deployment_id: parts[0], advisory_id: parts[1] };
   }
 
+  // Check ecosystem
+  if (ecoVals.length > 1) failValidation(`Duplicate 'ecosystem' query parameter`);
   let ecosystem = null;
   if (ecoVals.length === 1) {
     ecosystem = validateEcosystem(ecoVals[0], 'ecosystem');
   }
 
+  // Check as_of after limit and after
+  const asOf = validateAsOfParam(searchParams, minAsOfDay, highestDay);
+
+  if (depVals.length > 1) failValidation(`Duplicate 'deployment_id' query parameter`);
   let deploymentId = null;
   if (depVals.length === 1) {
     deploymentId = depVals[0];
   }
 
-  return { limit, after, deployment_id: deploymentId, ecosystem };
+  return { limit, after, deployment_id: deploymentId, ecosystem, as_of: asOf };
 }
 
 module.exports = {
@@ -470,6 +526,7 @@ module.exports = {
   validateIntRange,
   validateWindows,
   validateRange,
+  validateRequires,
   versionInRange,
   versionInRanges,
   validateResetBody,
@@ -483,5 +540,6 @@ module.exports = {
   validateChangeBody,
   validatePlanBody,
   validateIdempotencyKeyHeader,
+  validateAsOfParam,
   validateExposuresQuery,
 };
