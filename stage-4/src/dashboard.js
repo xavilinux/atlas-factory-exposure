@@ -270,7 +270,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   var requestSeq = 0;
 
   function parseJsonPreserveInts(text) {
-    var safe = text.replace(/("(?:day|risk|fix_by|opened_day|open_exposures|overdue|exploited_open)"\\s*:\\s*)(-?\\d+)/g, '$1"$2"');
+    var safe = text.replace(/("(?:day|risk|fix_by|opened_day|accepted_until|open_exposures|overdue|exploited_open)"\\s*:\\s*)(-?\\d+)/g, '$1"$2"');
     return JSON.parse(safe);
   }
 

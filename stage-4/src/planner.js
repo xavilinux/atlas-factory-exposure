@@ -1,6 +1,6 @@
 'use strict';
 
-const { compareVersions, versionInRange, versionInRanges } = require('./versions');
+const { parseVersion, compareVersions, versionInRange, versionInRanges } = require('./versions');
 
 const SCHED_HORIZON = 21; // 3 full weeks (exact multiple of 7)
 const EVAL_HORIZON = 42;  // 42-day discounted evaluation window avoids boundary bias
@@ -47,16 +47,118 @@ function getExploitMultArray(likelihood) {
   return arr;
 }
 
+// Compute per-deployment & per-(dep, pkg) empirical upgrade reliability from past plans & scans.
+function computeUpgradeReliability(state, planDay) {
+  const depStats = new Map();       // depId -> { succ, fail }
+  const depPkgFails = new Map();    // `${depId}\0${pkgKey}` -> count of failed past plans
+  const pendingLate = new Set();    // `${depId}\0${pkgKey}` recently planned while late scans observed
+
+  let fleetSucc = 0;
+  let fleetFail = 0;
+  const hasLateScans = state.observedLateScans > 0;
+  const maxDelay = state.maxObservedScanDelay || 0;
+
+  const parsedVerCache = new Map();
+  for (const plan of state.plansByDay.values()) {
+    if (plan.day >= planDay) continue;
+    const pDay = plan.day;
+    const age = Number(planDay - pDay);
+    const upgs = plan.upgrades;
+    for (let i = 0; i < upgs.length; i++) {
+      const u = upgs[i];
+      const dep = state.deployments.get(u.deployment_id);
+      if (!dep) continue;
+      const pkgKey = u.ecosystem + '\0' + u.package;
+      const vKey = u.ecosystem + '\0' + u.version;
+      let targetParsed = parsedVerCache.get(vKey);
+      if (targetParsed === undefined) {
+        targetParsed = parseVersion(u.ecosystem, u.version);
+        parsedVerCache.set(vKey, targetParsed);
+      }
+      if (!targetParsed) continue;
+
+      let st = depStats.get(u.deployment_id);
+      if (!st) {
+        st = { succ: 0, fail: 0 };
+        depStats.set(u.deployment_id, st);
+      }
+
+      // Check scans of dep on/after pDay
+      const scans = dep.scanEvents;
+      let sawScanOnOrAfter = false;
+      let succeeded = false;
+      for (let s = scans.length - 1; s >= 0; s--) {
+        if (scans[s].day < pDay) break;
+        sawScanOnOrAfter = true;
+        const entry = scans[s].packages.get(pkgKey);
+        if (!entry || compareVersions(entry.parsed, targetParsed) >= 0) {
+          succeeded = true;
+          break;
+        }
+      }
+
+      if (succeeded) {
+        st.succ += 1;
+        fleetSucc += 1;
+      } else if (sawScanOnOrAfter || age >= 15) {
+        st.fail += 1.0;
+        fleetFail += 1.0;
+        const dpKey = u.deployment_id + '\0' + pkgKey;
+        depPkgFails.set(dpKey, (depPkgFails.get(dpKey) || 0) + 1);
+      } else if (!hasLateScans || age > maxDelay) {
+        const w = hasLateScans ? 0.85 : 0.9;
+        st.fail += w;
+        fleetFail += w;
+        const dpKey = u.deployment_id + '\0' + pkgKey;
+        depPkgFails.set(dpKey, (depPkgFails.get(dpKey) || 0) + 1);
+      } else {
+        // Within observed late-scan delay and no scan received since pDay
+        st.fail += 0.2;
+        fleetFail += 0.2;
+        pendingLate.add(u.deployment_id + '\0' + pkgKey);
+      }
+    }
+  }
+
+  const totalFleet = fleetSucc + fleetFail;
+  const fleetMean = totalFleet >= 3 ? (fleetSucc + 2.0) / (totalFleet + 2.2) : 0.95;
+  const fleetFailRate = totalFleet >= 3 ? (fleetFail / totalFleet) : 0.0;
+  const PRIOR_M = 2.5;
+
+  function getMultiplier(depId, pkgKey) {
+    const st = depStats.get(depId);
+    let p = st ? (st.succ + PRIOR_M * fleetMean) / (st.succ + st.fail + PRIOR_M) : fleetMean;
+    if (p < 0.08) p = 0.08;
+    if (p > 1.0) p = 1.0;
+
+    const dpKey = depId + '\0' + pkgKey;
+    const fails = depPkgFails.get(dpKey) || 0;
+    if (fails >= 2) {
+      p *= 1.0 / (1.0 + 0.55 * (fails - 1));
+      if (p < 0.05) p = 0.05;
+    }
+
+    if (pendingLate.has(dpKey) && fleetFailRate < 0.15) {
+      p *= 0.45;
+    }
+    return p;
+  }
+
+  return { getMultiplier, fleetFailRate };
+}
+
 // Compute exact discounted savings[0..SCHED_HORIZON-1] for upgrading (dep, pkg) to a release with `hitSet`/`hitIndices`.
-// Works for BOTH exposed packages AND non-exposed helper packages (returns 0 if helper opens nothing, negative if it opens an advisory).
-function evaluateReleaseSavings(dep, openExps, advs, hitSet, hitIndices, planDay) {
+// Accounts for Stage 4 acceptances (weight = 0 on accepted days), dynamic fix_by, and empirical upgrade reliability.
+function evaluateReleaseSavings(state, dep, openExps, advs, hitSet, hitIndices, planDay, relMult = 1.0) {
   const closedExps = [];
+  let closedUnacceptedCount = 0;
   const openAdvIdSet = new Set();
   for (let i = 0; i < openExps.length; i++) {
     const exp = openExps[i];
     openAdvIdSet.add(exp.advIdx);
     if (!hitSet || !hitSet.has(exp.advIdx)) {
       closedExps.push(exp);
+      if (!exp.acceptedOnPlanDay) closedUnacceptedCount++;
     }
   }
 
@@ -72,7 +174,7 @@ function evaluateReleaseSavings(dep, openExps, advs, hitSet, hitIndices, planDay
 
   const savings = new Float64Array(SCHED_HORIZON);
   if (closedExps.length === 0 && newlyOpened.length === 0) {
-    return { savings, closedCount: 0, openedCount: 0 };
+    return { savings, closedCount: 0, closedUnacceptedCount: 0, openedCount: 0 };
   }
 
   const crit = dep.criticality;
@@ -90,8 +192,12 @@ function evaluateReleaseSavings(dep, openExps, advs, hitSet, hitIndices, planDay
       const fixDiff = fixDiffBig > BigInt(EVAL_HORIZON) ? EVAL_HORIZON + 1
         : fixDiffBig < -1n ? -1
         : Number(fixDiffBig);
+      const accMask = exp.accMask !== undefined
+        ? exp.accMask
+        : state.getAcceptanceMask(dep.deployment_id, adv.advisory_id, planDay, EVAL_HORIZON);
 
       for (let u = 0; u < EVAL_HORIZON; u++) {
+        if (accMask !== null && accMask[u] === 1) continue;
         const ov = u > fixDiff ? 5.0 : 1.0;
         const ex = isExploited ? 10.0 : exArr[u];
         closedRate[u] += base * ov * ex * DISCOUNT[u];
@@ -104,10 +210,9 @@ function evaluateReleaseSavings(dep, openExps, advs, hitSet, hitIndices, planDay
 
   if (newlyOpened.length === 0) {
     for (let t = 0; t < SCHED_HORIZON; t++) {
-      savings[t] = suffix[t];
+      savings[t] = suffix[t] * relMult;
     }
   } else {
-    // O(EVAL_HORIZON) exact computation using suffix sums per newly opened advisory!
     const openedTotal = new Float64Array(SCHED_HORIZON);
     const baseSuffix = new Float64Array(EVAL_HORIZON + 1);
     for (let j = 0; j < newlyOpened.length; j++) {
@@ -117,24 +222,28 @@ function evaluateReleaseSavings(dep, openExps, advs, hitSet, hitIndices, planDay
       const isExploited = adv.exploited_day !== null && adv.exploited_day <= planDay;
       const exArr = isExploited ? null : getExploitMultArray(adv.likelihood);
       const sla = slaOffsetNum(adv.severity);
+      const accMask = state.getAcceptanceMask(dep.deployment_id, adv.advisory_id, planDay, EVAL_HORIZON);
       baseSuffix[EVAL_HORIZON] = 0.0;
       for (let u = EVAL_HORIZON - 1; u >= 0; u--) {
+        if (accMask !== null && accMask[u] === 1) {
+          baseSuffix[u] = baseSuffix[u + 1];
+          continue;
+        }
         const ex = isExploited ? 10.0 : exArr[u];
         baseSuffix[u] = baseSuffix[u + 1] + base * ex * DISCOUNT[u];
       }
       for (let t = 0; t < SCHED_HORIZON; t++) {
-        // ov = 1 for u in [t..t+sla], ov = 5 (extra +4) for u in [t+sla+1..EVAL_HORIZON-1]
         const ovStart = t + sla + 1;
         const extraOv = ovStart < EVAL_HORIZON ? 4.0 * baseSuffix[ovStart] : 0.0;
         openedTotal[t] += baseSuffix[t] + extraOv;
       }
     }
     for (let t = 0; t < SCHED_HORIZON; t++) {
-      savings[t] = suffix[t] - openedTotal[t];
+      savings[t] = (suffix[t] - openedTotal[t]) * relMult;
     }
   }
 
-  return { savings, closedCount: closedExps.length, openedCount: newlyOpened.length };
+  return { savings, closedCount: closedExps.length, closedUnacceptedCount, openedCount: newlyOpened.length };
 }
 
 function isBetterEval(ev, bestEval, firstValidDay) {
@@ -274,7 +383,11 @@ function buildFleetCatalog(state) {
     if (entry) return entry;
 
     const relsAsc = state.getSortedReleases(pkgKey) || [];
-    const advs = state.advisoriesByPkg.get(pkgKey) || [];
+    const rawAdvs = state.advisoriesByPkg.get(pkgKey) || [];
+    const advs = [];
+    for (let i = 0; i < rawAdvs.length; i++) {
+      if (rawAdvs[i].withdrawn_day === null) advs.push(rawAdvs[i]);
+    }
     const advIdxMap = new Map();
     for (let i = 0; i < advs.length; i++) {
       advIdxMap.set(advs[i].advisory_id, i);
@@ -354,7 +467,7 @@ function buildFleetCatalog(state) {
 }
 
 // Build a compact per-(deployment, ecosystem) constraint model for exact conflict-driven co-upgrade solving.
-function buildDepEcoModel(state, dep, eco, planDay, fleetCatalog, useAllReleases = false) {
+function buildDepEcoModel(state, dep, eco, planDay, fleetCatalog, useAllReleases = false, reliability = null) {
   const pkgs = [];
   const nameToIdx = new Map();
 
@@ -390,12 +503,19 @@ function buildDepEcoModel(state, dep, eco, planDay, fleetCatalog, useAllReleases
       const idx = nameToIdx.get(exp.package);
       if (idx === undefined) continue;
       const cat = fleetCatalog.getPkgCatalog(exp.pkgKey);
+      const adv = state.advisories.get(exp.advisory_id);
+      if (!adv || adv.withdrawn_day !== null) continue;
+      const accMask = state.getAcceptanceMask(dep.deployment_id, exp.advisory_id, planDay, EVAL_HORIZON);
+      const acceptedOnPlanDay = accMask !== null && accMask[0] === 1;
+      const fixBy = exp.opened_day + BigInt(slaOffsetNum(adv.severity));
       pkgs[idx].openExps.push({
         exp,
         advisory_id: exp.advisory_id,
-        adv: state.advisories.get(exp.advisory_id),
+        adv,
         advIdx: cat.advIdxMap.get(exp.advisory_id),
-        fix_by: exp.fix_by,
+        fix_by: fixBy,
+        accMask,
+        acceptedOnPlanDay,
       });
     }
   }
@@ -469,8 +589,9 @@ function buildDepEcoModel(state, dep, eco, planDay, fleetCatalog, useAllReleases
         }
       }
 
+      const relMult = reliability ? reliability.getMultiplier(dep.deployment_id, p.pkgKey) : 1.0;
       if (hasOpenExps) {
-        const ev = evaluateReleaseSavings(dep, p.openExps, cat.advs, cand.hitSet, cand.hitIndices, planDay);
+        const ev = evaluateReleaseSavings(state, dep, p.openExps, cat.advs, cand.hitSet, cand.hitIndices, planDay, relMult);
         p.validRels.push({
           rel: cand.rel,
           version: cand.version,
@@ -483,6 +604,7 @@ function buildDepEcoModel(state, dep, eco, planDay, fleetCatalog, useAllReleases
           reqMap,
           savings: ev.savings,
           closedCount: ev.closedCount,
+          closedUnacceptedCount: ev.closedUnacceptedCount,
           openedCount: ev.openedCount,
         });
       } else {
@@ -498,16 +620,19 @@ function buildDepEcoModel(state, dep, eco, planDay, fleetCatalog, useAllReleases
           reqs,
           reqMap,
           _savings: cand.hitIndices.length === 0 ? ZERO_SAVINGS : null,
+          _state: state,
           _advs: cat.advs,
           _dep: dep,
           _planDay: planDay,
+          _relMult: relMult,
           get savings() {
             if (this._savings === null) {
-              this._savings = evaluateReleaseSavings(this._dep, [], this._advs, this.hitSet, this.hitIndices, this._planDay).savings;
+              this._savings = evaluateReleaseSavings(this._state, this._dep, [], this._advs, this.hitSet, this.hitIndices, this._planDay, this._relMult).savings;
             }
             return this._savings;
           },
           closedCount: 0,
+          closedUnacceptedCount: 0,
           openedCount: cand.hitIndices.length,
         };
         p.validRels.push(relObj);
@@ -868,7 +993,11 @@ function estimateFutureCaps(state, planDay, slots) {
 function buildPackageCandidatesSimple(state, pkgKey) {
   const relsAsc = state.getSortedReleases(pkgKey);
   if (!relsAsc || relsAsc.length === 0) return { candidates: [], newestClean: null, advs: [] };
-  const advs = state.advisoriesByPkg.get(pkgKey) || [];
+  const rawAdvs = state.advisoriesByPkg.get(pkgKey) || [];
+  const advs = [];
+  for (let i = 0; i < rawAdvs.length; i++) {
+    if (rawAdvs[i].withdrawn_day === null) advs.push(rawAdvs[i]);
+  }
 
   const seenKeys = new Set();
   const candidates = [];
@@ -911,6 +1040,7 @@ function buildPackageCandidatesSimple(state, pkgKey) {
 function planNoRequirements(state, planDay, slots) {
   const startTime = Date.now();
   const planDow = Number(planDay % 7n);
+  const reliability = computeUpgradeReliability(state, planDay);
   const pkgCache = new Map();
   const advIndexByPkg = new Map();
 
@@ -981,35 +1111,48 @@ function planNoRequirements(state, planDay, slots) {
       if (pkgInfo.candidates.length === 0) continue;
       const idxMap = advIndexByPkg.get(pkgKey);
 
-      const enrichedExps = new Array(exps.length);
+      const enrichedExps = [];
       for (let i = 0; i < exps.length; i++) {
         const exp = exps[i];
-        enrichedExps[i] = {
-          adv: state.advisories.get(exp.advisory_id),
+        const adv = state.advisories.get(exp.advisory_id);
+        if (!adv || adv.withdrawn_day !== null) continue;
+        const accMask = state.getAcceptanceMask(depId, exp.advisory_id, planDay, EVAL_HORIZON);
+        const acceptedOnPlanDay = accMask !== null && accMask[0] === 1;
+        enrichedExps.push({
+          adv,
           advIdx: idxMap.get(exp.advisory_id),
-          fix_by: exp.fix_by,
-        };
+          fix_by: exp.opened_day + BigInt(slaOffsetNum(adv.severity)),
+          accMask,
+          acceptedOnPlanDay,
+        });
       }
+      if (enrichedExps.length === 0) continue;
 
       const eco = pkgEntry.ecosystem;
       const pkgName = pkgEntry.package;
+      const relMult = reliability.getMultiplier(depId, pkgKey);
 
       if (eco === 'plain') {
         let bestEval = null;
+        let bestUnaccEval = null;
         if (pkgInfo.newestClean && compareVersions(pkgEntry.parsed, pkgInfo.newestClean.parsed) < 0) {
-          const ev = evaluateReleaseSavings(dep, enrichedExps, pkgInfo.advs, pkgInfo.newestClean.hitSet, pkgInfo.newestClean.hitIndices, planDay);
+          const ev = evaluateReleaseSavings(state, dep, enrichedExps, pkgInfo.advs, pkgInfo.newestClean.hitSet, pkgInfo.newestClean.hitIndices, planDay, relMult);
           if (ev.closedCount > 0) {
             bestEval = { ...ev, version: pkgInfo.newestClean.version, parsed: pkgInfo.newestClean.parsed, canonKey: pkgInfo.newestClean.canonKey };
+            if (ev.closedUnacceptedCount > 0) bestUnaccEval = bestEval;
           }
         } else {
           for (let c = 0; c < pkgInfo.candidates.length; c++) {
             const cand = pkgInfo.candidates[c];
             if (compareVersions(pkgEntry.parsed, cand.parsed) >= 0) continue;
-            const raw = evaluateReleaseSavings(dep, enrichedExps, pkgInfo.advs, cand.hitSet, cand.hitIndices, planDay);
+            const raw = evaluateReleaseSavings(state, dep, enrichedExps, pkgInfo.advs, cand.hitSet, cand.hitIndices, planDay, relMult);
             if (raw.closedCount === 0) continue;
             const ev = { ...raw, version: cand.version, parsed: cand.parsed, canonKey: cand.canonKey };
             if (!bestEval || isBetterEval(ev, bestEval, firstValidDay)) {
               bestEval = ev;
+            }
+            if (ev.closedUnacceptedCount > 0 && (!bestUnaccEval || isBetterEval(ev, bestUnaccEval, firstValidDay))) {
+              bestUnaccEval = ev;
             }
           }
         }
@@ -1026,6 +1169,7 @@ function planNoRequirements(state, planDay, slots) {
           validDays,
           validDayMask,
           bestEval,
+          bestUnaccEval,
           allEvals: [bestEval],
         });
         if (inWindowToday) day0EligibleDpIndices.push(dpIdx);
@@ -1055,15 +1199,19 @@ function planNoRequirements(state, planDay, slots) {
       } else {
         const validEvals = [];
         let bestEval = null;
+        let bestUnaccEval = null;
         for (let c = 0; c < pkgInfo.candidates.length; c++) {
           const cand = pkgInfo.candidates[c];
           if (compareVersions(pkgEntry.parsed, cand.parsed) >= 0) continue;
-          const raw = evaluateReleaseSavings(dep, enrichedExps, pkgInfo.advs, cand.hitSet, cand.hitIndices, planDay);
+          const raw = evaluateReleaseSavings(state, dep, enrichedExps, pkgInfo.advs, cand.hitSet, cand.hitIndices, planDay, relMult);
           if (raw.closedCount === 0) continue;
           const ev = { ...raw, version: cand.version, parsed: cand.parsed, canonKey: cand.canonKey };
           validEvals.push(ev);
           if (!bestEval || isBetterEval(ev, bestEval, firstValidDay)) {
             bestEval = ev;
+          }
+          if (ev.closedUnacceptedCount > 0 && (!bestUnaccEval || isBetterEval(ev, bestUnaccEval, firstValidDay))) {
+            bestUnaccEval = ev;
           }
         }
         if (validEvals.length === 0) continue;
@@ -1079,6 +1227,7 @@ function planNoRequirements(state, planDay, slots) {
           validDays,
           validDayMask,
           bestEval,
+          bestUnaccEval,
           allEvals: validEvals,
         });
         if (inWindowToday) day0EligibleDpIndices.push(dpIdx);
@@ -1115,16 +1264,25 @@ function planNoRequirements(state, planDay, slots) {
 
   if (day0EligibleDpIndices.length === 0) return [];
 
-  // Fast path if all day-0 best choices fit within slots
+  // Fast path if all day-0 worthwhile/Rule-4-required choices fit within slots
   {
+    const fastPicks = [];
     let neededSlots = 0;
     const sharedNeeded = new Set();
     for (let i = 0; i < day0EligibleDpIndices.length; i++) {
       const dp = depPkgs[day0EligibleDpIndices[i]];
+      let chosenEv = null;
+      if (dp.bestEval.savings[0] > EPS) {
+        chosenEv = dp.bestEval;
+      } else if (dp.bestUnaccEval) {
+        chosenEv = dp.bestUnaccEval;
+      }
+      if (!chosenEv) continue;
+      fastPicks.push({ dp, ev: chosenEv });
       if (dp.ecosystem === 'plain') {
         neededSlots++;
       } else {
-        const sk = dp.pkgKey + '\0' + dp.bestEval.canonKey;
+        const sk = dp.pkgKey + '\0' + chosenEv.canonKey;
         if (!sharedNeeded.has(sk)) {
           sharedNeeded.add(sk);
           neededSlots++;
@@ -1132,15 +1290,12 @@ function planNoRequirements(state, planDay, slots) {
       }
     }
     if (neededSlots <= slots) {
-      const out = day0EligibleDpIndices.map((idx) => {
-        const dp = depPkgs[idx];
-        return {
-          deployment_id: dp.deployment_id,
-          ecosystem: dp.ecosystem,
-          package: dp.package,
-          version: dp.bestEval.version,
-        };
-      });
+      const out = fastPicks.map(({ dp, ev }) => ({
+        deployment_id: dp.deployment_id,
+        ecosystem: dp.ecosystem,
+        package: dp.package,
+        version: ev.version,
+      }));
       out.sort((a, b) => cmpStr(a.deployment_id, b.deployment_id) || cmpStr(a.ecosystem, b.ecosystem) || cmpStr(a.package, b.package));
       return out;
     }
@@ -1630,7 +1785,7 @@ function planNoRequirements(state, planDay, slots) {
     }
   }
 
-  // Unconditional Rule 4 enforcement
+  // Unconditional Rule 4 enforcement (only exposures NOT accepted on planDay count for Rule 4)
   if (usedSlots < slots) {
     for (let i = 0; i < day0EligibleDpIndices.length; i++) {
       const dpIdx = day0EligibleDpIndices[i];
@@ -1640,6 +1795,7 @@ function planNoRequirements(state, planDay, slots) {
       let bestFree = null;
       for (let j = 0; j < dp.allEvals.length; j++) {
         const ev = dp.allEvals[j];
+        if (ev.closedUnacceptedCount === 0) continue;
         if (sharedUsedSet.has(dp.pkgKey + '\0' + ev.canonKey)) {
           if (!bestFree || ev.savings[0] > bestFree.savings[0]) bestFree = ev;
         }
@@ -1656,9 +1812,10 @@ function planNoRequirements(state, planDay, slots) {
         if (assignedDp.has(dpIdx)) continue;
         const dp = depPkgs[dpIdx];
         if (dp.ecosystem !== 'plain') continue;
-        const score = dp.bestEval.savings[0];
+        if (!dp.bestUnaccEval) continue;
+        const score = dp.bestUnaccEval.savings[0];
         if (!bestChoice || score > bestChoice.score) {
-          bestChoice = { isPlain: true, score, dpIdx, version: dp.bestEval.version, canonKey: dp.bestEval.canonKey };
+          bestChoice = { isPlain: true, score, dpIdx, version: dp.bestUnaccEval.version, canonKey: dp.bestUnaccEval.canonKey };
         }
       }
 
@@ -1670,6 +1827,7 @@ function planNoRequirements(state, planDay, slots) {
         if (dp.ecosystem === 'plain') continue;
         for (let j = 0; j < dp.allEvals.length; j++) {
           const ev = dp.allEvals[j];
+          if (ev.closedUnacceptedCount === 0) continue;
           const sk = dp.pkgKey + '\0' + ev.canonKey;
           if (sharedUsedSet.has(sk)) continue;
           let entry = candBundles.get(sk);
@@ -1743,6 +1901,7 @@ function planNoRequirements(state, planDay, slots) {
 function planWithDependencies(state, planDay, slots) {
   const startTime = Date.now();
   const planDow = Number(planDay % 7n);
+  const reliability = computeUpgradeReliability(state, planDay);
   const fleetCatalog = buildFleetCatalog(state);
   const cap = estimateFutureCaps(state, planDay, slots);
   const H = SCHED_HORIZON;
@@ -1794,7 +1953,7 @@ function planWithDependencies(state, planDay, slots) {
 
     for (let ei = 0; ei < ecosSorted.length; ei++) {
       const eco = ecosSorted[ei];
-      const model = buildDepEcoModel(state, dep, eco, planDay, fleetCatalog);
+      const model = buildDepEcoModel(state, dep, eco, planDay, fleetCatalog, false, reliability);
       depModelsByKey.set(depId + '\0' + eco, model);
       if (inWindowToday) day0EligibleModels.push(model);
 
@@ -2614,7 +2773,7 @@ function planWithDependencies(state, planDay, slots) {
               nodeLimit: 1000,
             });
             if (!sol) continue;
-            if (!allowNonPositive && sol.netSavings <= EPS) continue;
+            if (sol.netSavings <= EPS && (!allowNonPositive || cand.closedUnacceptedCount === 0)) continue;
             if (!bestFree || sol.netSavings > bestFree.netSavings + EPS) bestFree = sol;
           }
           if (bestFree) {
@@ -2661,7 +2820,7 @@ function planWithDependencies(state, planDay, slots) {
 
             for (let c = 0; c < p.validRels.length; c++) {
               const cand = p.validRels[c];
-              if (cand.closedCount === 0) continue;
+              if (cand.closedUnacceptedCount === 0) continue;
 
               const sol = solveCoUpgradeForRelease(model, pi, cand, fixed, paidShared, remSlots, {
                 evalDay: 0,
@@ -2792,9 +2951,12 @@ function planBaseline(state, planDay, slots) {
     if (state.isDeploymentFrozenOn(dep, planDay)) continue;
 
     for (const exp of expMap.values()) {
+      // Stage 4 starting policy: leave off every open exposure accepted on the plan's day
+      if (state.getAcceptedUntil(depId, exp.advisory_id, planDay, Infinity) !== null) continue;
       const pkgEntry = dep.packages.get(exp.pkgKey);
       if (!pkgEntry) continue;
       const adv = state.advisories.get(exp.advisory_id);
+      if (!adv || adv.withdrawn_day !== null) continue;
       const relsAsc = state.getSortedReleases(exp.pkgKey);
       if (!relsAsc) continue;
 
@@ -2809,9 +2971,10 @@ function planBaseline(state, planDay, slots) {
       }
       if (closingRels.length === 0) continue;
 
+      const fixBy = exp.opened_day + BigInt(slaOffsetNum(adv.severity));
       let w = BigInt(dep.criticality) * BigInt(adv.severity);
       if (adv.exploited_day !== null && adv.exploited_day <= planDay) w *= 10n;
-      if (planDay > exp.fix_by) w *= 5n;
+      if (planDay > fixBy) w *= 5n;
 
       list.push({
         deployment_id: depId,

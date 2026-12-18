@@ -1,11 +1,11 @@
-# Exposure — Stage 3
+# Exposure — Stage 4
 
 ## Build and Run (Docker)
 
-From the `stage-3` directory, build the image and start the service:
+From the `stage-4` directory, build the image and start the service:
 
 ```sh
-docker build -t exposure-stage-3 . && docker run --rm -p 8080:8080 -e PORT=8080 exposure-stage-3
+docker build -t exposure-stage-4 . && docker run --rm -p 8080:8080 -e PORT=8080 exposure-stage-4
 ```
 
 To verify the service is healthy:
@@ -32,5 +32,6 @@ node test/test_contract.js
 node test/test_adverse.js
 node test/test_dashboard.js
 node test/test_stage3.js
+node test/test_stage4.js
 node test/bench_planner.js
 ```

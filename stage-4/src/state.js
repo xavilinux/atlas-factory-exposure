@@ -29,6 +29,9 @@ const { planOptimized } = require('./planner');
 const EXPORT_FORMAT_V1 = 'exposure-stage1-state-v1';
 const EXPORT_FORMAT_V2 = 'exposure-stage2-state-v1';
 const EXPORT_FORMAT_V3 = 'exposure-stage3-state-v1';
+const EXPORT_FORMAT_V4 = 'exposure-stage4-state-v1';
+
+const LATE_SCAN_WINDOW = 14n;
 
 function cmpStr(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -62,6 +65,19 @@ function computeExportChecksum(format, dataObj) {
   hash.update(format + ':');
   hash.update(canonicalJson(dataObj));
   return hash.digest('hex');
+}
+
+function compileRanges(ecosystem, rawRanges) {
+  return rawRanges.map((r) => ({
+    introduced: r.introduced,
+    fixed: r.fixed,
+    introParsed: r.introParsed !== undefined
+      ? r.introParsed
+      : (r.introduced !== null ? parseVersion(ecosystem, r.introduced) : null),
+    fixedParsed: r.fixedParsed !== undefined
+      ? r.fixedParsed
+      : (r.fixed !== null ? parseVersion(ecosystem, r.fixed) : null),
+  }));
 }
 
 function compileRequires(ecosystem, rawRequires) {
@@ -107,25 +123,39 @@ function formatRequires(requires) {
   return out;
 }
 
-// Binary search for the last entry in arr with arr[idx].day <= targetDay
-function findLastByDay(arr, targetDay) {
+// Find last index in events (sorted by day ASC, seq ASC) with day <= targetDay && seq <= cutoffSeq
+function findLastEventIdx(events, targetDay, cutoffSeq) {
+  if (!events || events.length === 0) return -1;
   let lo = 0;
-  let hi = arr.length - 1;
-  let ans = -1;
+  let hi = events.length - 1;
+  let upper = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
-    if (arr[mid].day <= targetDay) {
-      ans = mid;
+    if (events[mid].day <= targetDay) {
+      upper = mid;
       lo = mid + 1;
     } else {
       hi = mid - 1;
     }
   }
-  return ans >= 0 ? arr[ans] : null;
+  if (upper < 0) return -1;
+  if (cutoffSeq === Infinity) return upper;
+  for (let i = upper; i >= 0; i--) {
+    if (events[i].seq <= cutoffSeq) return i;
+  }
+  return -1;
 }
 
-// Binary search for the exposure interval open at end of targetDay:
-// opened_day <= targetDay && (closed_day === null || targetDay < closed_day)
+// Find largest index < startIdx in events with seq <= cutoffSeq
+function findPrevEventIdx(events, startIdx, cutoffSeq) {
+  if (cutoffSeq === Infinity) return startIdx - 1;
+  for (let i = startIdx - 1; i >= 0; i--) {
+    if (events[i].seq <= cutoffSeq) return i;
+  }
+  return -1;
+}
+
+// Binary search for the exposure interval open at end of targetDay (Stage 3 pre-import history)
 function findActiveIntervalAt(intervals, targetDay) {
   let lo = 0;
   let hi = intervals.length - 1;
@@ -153,6 +183,15 @@ class State {
   clear() {
     this.highestDay = 0n;
     this.minAsOfDay = 0n;
+    this.minKnownDay = 0n;
+    this.minScanDay = 0n;
+    this.baseImportDay = null;              // BigInt | null (non-null if upgraded from Stage 1/2/3)
+    this.baseOpenExposures = null;          // Map<depId, Map<advId, BigInt>> | null
+    this.baseExposureHistory = null;        // Map<depId, Map<advId, Interval[]>> | null (Stage 3 upgrade only)
+    this.nextSeq = 0;                       // Strictly increasing accepted request counter
+    this.dayTransitions = [];               // Array<{ day: BigInt, beforeSeq: number }>
+    this.observedLateScans = 0;
+    this.maxObservedScanDelay = 0;
     this.hasAnyRequirements = false;
     this.feedToken = null;
     this.scannerToken = null;
@@ -167,10 +206,127 @@ class State {
     this.advisories = new Map();            // advisory_id -> Advisory
     this.advisoriesByPkg = new Map();       // pkgKey -> Advisory[]
     this.exposuresByDep = new Map();        // deployment_id -> Map<advisory_id, Exposure> (live)
-    this.exposureHistoryByDep = new Map();  // deployment_id -> Map<advisory_id, Interval[]>
+    this.acceptancesByDep = new Map();      // deployment_id -> Map<advisory_id, Array<{ from, until, seq }>>
     this.plansByDay = new Map();            // dayStr -> { day, slots, upgrades }
     this.planHistory = [];                  // Array<{ day, slots }>
     this.idempotency = new Map();           // callerKey -> Map<key, { path, canonicalBody, status, responseJson }>
+  }
+
+  // --- Sequence & temporal helpers ---
+
+  _advanceTimeAndSeq(day) {
+    this.nextSeq += 1;
+    if (day > this.highestDay) {
+      this.dayTransitions.push({ day, beforeSeq: this.nextSeq - 1 });
+      this.highestDay = day;
+    }
+    return this.nextSeq;
+  }
+
+  getCutoffSeq(known) {
+    if (known === null || known >= this.highestDay) return Infinity;
+    const dt = this.dayTransitions;
+    let lo = 0;
+    let hi = dt.length - 1;
+    let ans = dt.length;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (dt[mid].day > known) {
+        ans = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    return ans < dt.length ? dt[ans].beforeSeq : Infinity;
+  }
+
+  getAcceptedUntil(depId, advId, day, cutoffSeq = Infinity) {
+    const depAcc = this.acceptancesByDep.get(depId);
+    if (!depAcc) return null;
+    const list = depAcc.get(advId);
+    if (!list || list.length === 0) return null;
+    let best = null;
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (a.seq > cutoffSeq) continue;
+      if (a.from <= day && day <= a.until) {
+        if (best === null || a.until > best) {
+          best = a.until;
+        }
+      }
+    }
+    return best;
+  }
+
+  // Returns Uint8Array(horizon) where arr[u] = 1 iff (depId, advId) is accepted on planDay + BigInt(u), or null if no acceptances exist.
+  getAcceptanceMask(depId, advId, planDay, horizon) {
+    const depAcc = this.acceptancesByDep.get(depId);
+    if (!depAcc) return null;
+    const list = depAcc.get(advId);
+    if (!list || list.length === 0) return null;
+    let mask = null;
+    const endDay = planDay + BigInt(horizon - 1);
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (a.until < planDay || a.from > endDay) continue;
+      if (mask === null) mask = new Uint8Array(horizon);
+      const startU = a.from <= planDay ? 0 : Number(a.from - planDay);
+      const stopU = a.until >= endDay ? horizon - 1 : Number(a.until - planDay);
+      for (let u = startU; u <= stopU; u++) {
+        mask[u] = 1;
+      }
+    }
+    return mask;
+  }
+
+  _getBaseOpenedDay(depId, advId) {
+    if (!this.baseOpenExposures) return null;
+    const m = this.baseOpenExposures.get(depId);
+    if (!m) return null;
+    const d = m.get(advId);
+    return d !== undefined ? d : null;
+  }
+
+  // Exact backwards walk computing opened_day of exposure (dep, adv) given it holds at (scanEvents[scanIdx], adv.timeline[advIdx])
+  _computeOpenedDayAt(dep, adv, asOf, cutoffSeq, scanIdx, advIdx) {
+    const scanEvents = dep.scanEvents;
+    const advTimeline = adv.timeline;
+    const pkgKey = adv.pkgKey;
+    let sIdx = scanIdx;
+    let aIdx = advIdx;
+
+    while (true) {
+      const S = scanEvents[sIdx];
+      const A = advTimeline[aIdx];
+
+      // Both reached pre-import baseline (seq === 0): exposure was already open at import time
+      if (S.seq === 0 && A.seq === 0) {
+        const baseOpened = this._getBaseOpenedDay(dep.deployment_id, adv.advisory_id);
+        return baseOpened !== null ? baseOpened : (S.day > A.day ? S.day : A.day);
+      }
+
+      const scanIsLater = (S.day > A.day) || (S.day === A.day && S.seq > A.seq);
+      if (scanIsLater) {
+        const prevSIdx = findPrevEventIdx(scanEvents, sIdx, cutoffSeq);
+        if (prevSIdx < 0) return S.day;
+        const prevPkg = scanEvents[prevSIdx].packages.get(pkgKey);
+        if (!prevPkg || !versionInRanges(prevPkg.parsed, A.ranges)) {
+          return S.day;
+        }
+        sIdx = prevSIdx;
+      } else {
+        const prevAIdx = findPrevEventIdx(advTimeline, aIdx, cutoffSeq);
+        if (prevAIdx < 0) return A.day;
+        const prevA = advTimeline[prevAIdx];
+        if (prevA.type === 'withdraw') return A.day;
+        const curPkg = S.packages.get(pkgKey);
+        if (!curPkg || !versionInRanges(curPkg.parsed, prevA.ranges)) {
+          return A.day;
+        }
+        aIdx = prevAIdx;
+      }
+    }
   }
 
   // --- Auth ---
@@ -244,7 +400,6 @@ class State {
     const viaByPkgKey = new Map();
     if (!packagesMap || packagesMap.size === 0) return viaByPkgKey;
 
-    // Partition running packages by ecosystem (requirements are strictly intra-ecosystem)
     const byEco = new Map();
     for (const [pkgKey, entry] of packagesMap.entries()) {
       let ecoMap = byEco.get(entry.ecosystem);
@@ -337,8 +492,10 @@ class State {
     if (asOf === null || asOf === this.highestDay) {
       return this.formatDeployment(dep);
     }
-    const cfg = findLastByDay(dep.configHistory, asOf);
-    const scan = findLastByDay(dep.scanHistory, asOf);
+    const cfgIdx = findLastEventIdx(dep.configEvents, asOf, Infinity);
+    const scanIdx = findLastEventIdx(dep.scanEvents, asOf, Infinity);
+    const cfg = cfgIdx >= 0 ? dep.configEvents[cfgIdx] : null;
+    const scan = scanIdx >= 0 ? dep.scanEvents[scanIdx] : null;
     return {
       deployment_id: dep.deployment_id,
       team_id: dep.team_id,
@@ -359,53 +516,33 @@ class State {
       likelihood: adv.likelihood,
       published_day: adv.published_day,
       exploited_day: adv.exploited_day,
+      amended_day: adv.amended_day,
+      withdrawn_day: adv.withdrawn_day,
     };
   }
 
-  _openExposure(depId, adv, day) {
-    const fixBy = day + slaOffset(adv.severity);
-    this.exposuresByDep.get(depId).set(adv.advisory_id, {
-      deployment_id: depId,
-      advisory_id: adv.advisory_id,
-      ecosystem: adv.ecosystem,
-      package: adv.package,
-      pkgKey: adv.pkgKey,
-      opened_day: day,
-      fix_by: fixBy,
-    });
-
-    const histMap = this.exposureHistoryByDep.get(depId);
-    let list = histMap.get(adv.advisory_id);
-    if (!list) {
-      list = [];
-      histMap.set(adv.advisory_id, list);
-    }
-    list.push({
-      deployment_id: depId,
-      advisory_id: adv.advisory_id,
-      ecosystem: adv.ecosystem,
-      package: adv.package,
-      pkgKey: adv.pkgKey,
-      opened_day: day,
-      fix_by: fixBy,
-      closed_day: null,
-    });
-  }
-
-  _closeExposure(depId, advId, day) {
-    this.exposuresByDep.get(depId).delete(advId);
-    const histMap = this.exposureHistoryByDep.get(depId);
-    const list = histMap.get(advId);
-    if (list && list.length > 0) {
-      const cur = list[list.length - 1];
-      if (cur.closed_day === null) {
-        if (cur.opened_day === day) {
-          // Opened and closed on the same day -> never open at end of any day
-          list.pop();
-          if (list.length === 0) histMap.delete(advId);
-        } else {
-          cur.closed_day = day;
-        }
+  _reconcileDeploymentLiveExposures(dep) {
+    const expMap = this.exposuresByDep.get(dep.deployment_id);
+    expMap.clear();
+    if (dep.scanEvents.length === 0) return;
+    const scanIdx = dep.scanEvents.length - 1;
+    for (const [pkgKey, pkgEntry] of dep.packages.entries()) {
+      const advs = this.advisoriesByPkg.get(pkgKey);
+      if (!advs || advs.length === 0) continue;
+      for (let i = 0; i < advs.length; i++) {
+        const adv = advs[i];
+        if (adv.withdrawn_day !== null) continue;
+        if (!versionInRanges(pkgEntry.parsed, adv.ranges)) continue;
+        const advIdx = adv.timeline.length - 1;
+        const openedDay = this._computeOpenedDayAt(dep, adv, this.highestDay, Infinity, scanIdx, advIdx);
+        expMap.set(adv.advisory_id, {
+          deployment_id: dep.deployment_id,
+          advisory_id: adv.advisory_id,
+          ecosystem: adv.ecosystem,
+          package: adv.package,
+          pkgKey: adv.pkgKey,
+          opened_day: openedDay,
+        });
       }
     }
   }
@@ -414,7 +551,6 @@ class State {
 
   applyReset(validated) {
     this.clear();
-    this.minAsOfDay = 0n;
     this.feedToken = validated.feed_token;
     this.scannerToken = validated.scanner_token;
     this.opsToken = validated.ops_token;
@@ -446,16 +582,17 @@ class State {
         packages: new Map(),
         freezes: [],
         last_scan_day: null,
-        configHistory: [{
+        configEvents: [{
           day: 0n,
+          seq: 0,
           criticality: d.criticality,
           windows: d.windows.slice(),
         }],
-        scanHistory: [],
+        scanEvents: [],
         viaCache: null,
       });
       this.exposuresByDep.set(d.deployment_id, new Map());
-      this.exposureHistoryByDep.set(d.deployment_id, new Map());
+      this.acceptancesByDep.set(d.deployment_id, new Map());
     }
   }
 
@@ -523,7 +660,7 @@ class State {
   }
 
   _mutateToken(body) {
-    if (body.day > this.highestDay) this.highestDay = body.day;
+    this._advanceTimeAndSeq(body.day);
     if (body.role === 'feed') {
       if (this.feedToken !== null) this.activeTokens.delete(this.feedToken);
       this.feedToken = body.token;
@@ -593,7 +730,7 @@ class State {
   }
 
   _mutateRelease(body) {
-    if (body.day > this.highestDay) this.highestDay = body.day;
+    this._advanceTimeAndSeq(body.day);
     const pkgKey = makePkgKey(body.ecosystem, body.package);
     let pkgMap = this.releasesByPkg.get(pkgKey);
     if (!pkgMap) {
@@ -669,7 +806,7 @@ class State {
   }
 
   _mutateYank(ecosystem, pkg, canonKey, day) {
-    if (day > this.highestDay) this.highestDay = day;
+    this._advanceTimeAndSeq(day);
     const pkgKey = makePkgKey(ecosystem, pkg);
     const pkgMap = this.releasesByPkg.get(pkgKey);
     const rel = pkgMap.get(canonKey);
@@ -720,7 +857,7 @@ class State {
   }
 
   _mutateFreeze(body) {
-    if (body.day > this.highestDay) this.highestDay = body.day;
+    this._advanceTimeAndSeq(body.day);
     const dep = this.deployments.get(body.deployment_id);
     dep.freezes.push({
       deployment_id: body.deployment_id,
@@ -769,15 +906,10 @@ class State {
   }
 
   _mutateAdvisory(body) {
-    if (body.day > this.highestDay) this.highestDay = body.day;
+    const seq = this._advanceTimeAndSeq(body.day);
     const eco = body.ecosystem;
     const pkgKey = makePkgKey(eco, body.package);
-    const compiledRanges = body.ranges.map((r) => ({
-      introduced: r.introduced,
-      fixed: r.fixed,
-      introParsed: r.introduced !== null ? parseVersion(eco, r.introduced) : null,
-      fixedParsed: r.fixed !== null ? parseVersion(eco, r.fixed) : null,
-    }));
+    const compiledRanges = compileRanges(eco, body.ranges);
     const adv = {
       advisory_id: body.advisory_id,
       ecosystem: eco,
@@ -788,6 +920,16 @@ class State {
       likelihood: body.likelihood,
       published_day: body.day,
       exploited_day: null,
+      exploited_seq: null,
+      amended_day: null,
+      withdrawn_day: null,
+      timeline: [{
+        type: 'publish',
+        day: body.day,
+        seq,
+        ranges: compiledRanges,
+        severity: body.severity,
+      }],
     };
     this.advisories.set(adv.advisory_id, adv);
     let list = this.advisoriesByPkg.get(pkgKey);
@@ -802,8 +944,144 @@ class State {
       const pkgEntry = dep.packages.get(pkgKey);
       if (!pkgEntry) continue;
       if (versionInRanges(pkgEntry.parsed, adv.ranges)) {
-        this._openExposure(dep.deployment_id, adv, body.day);
+        this.exposuresByDep.get(dep.deployment_id).set(adv.advisory_id, {
+          deployment_id: dep.deployment_id,
+          advisory_id: adv.advisory_id,
+          ecosystem: adv.ecosystem,
+          package: adv.package,
+          pkgKey: adv.pkgKey,
+          opened_day: body.day,
+        });
       }
+    }
+    return adv;
+  }
+
+  handlePostAdvisoryAmendment(caller, advisoryId, idemKey, reqPath, canonicalBody, body) {
+    const cached = this.checkIdempotency(caller.callerKey, idemKey, reqPath, canonicalBody);
+    if (cached) return { status: cached.status, bodyJson: cached.bodyJson, walRecord: null };
+
+    if (body.day < this.highestDay) {
+      return this._refuseAndRecord(caller.callerKey, idemKey, reqPath, canonicalBody, 409, 'stale_time', 'Request day is older than highest accepted day');
+    }
+
+    const adv = this.advisories.get(advisoryId);
+    if (adv.withdrawn_day !== null) {
+      return this._refuseAndRecord(caller.callerKey, idemKey, reqPath, canonicalBody, 409, 'withdrawn', 'Advisory has been withdrawn');
+    }
+
+    this._mutateAdvisoryAmendment(advisoryId, body);
+    const bodyJson = stringifyJson({ advisory: this.formatAdvisory(adv) });
+    this.recordIdempotency(caller.callerKey, idemKey, reqPath, canonicalBody, 200, bodyJson);
+
+    return {
+      status: 200,
+      bodyJson,
+      walRecord: {
+        op: 'amend',
+        advisory_id: advisoryId,
+        day: body.day,
+        ranges: body.ranges !== undefined ? body.ranges : null,
+        severity: body.severity !== undefined ? BigInt(body.severity) : null,
+        caller_key: caller.callerKey,
+        idem_key: idemKey,
+        path: reqPath,
+        canonical_body: canonicalBody,
+        status: 200n,
+        response_json: bodyJson,
+      },
+    };
+  }
+
+  _mutateAdvisoryAmendment(advisoryId, body) {
+    const seq = this._advanceTimeAndSeq(body.day);
+    const adv = this.advisories.get(advisoryId);
+    const rangesChanged = body.ranges !== undefined && body.ranges !== null;
+    if (rangesChanged) {
+      adv.ranges = compileRanges(adv.ecosystem, body.ranges);
+    }
+    if (body.severity !== undefined && body.severity !== null) {
+      adv.severity = Number(body.severity);
+    }
+    adv.amended_day = body.day;
+    adv.timeline.push({
+      type: 'amend',
+      day: body.day,
+      seq,
+      ranges: adv.ranges,
+      severity: adv.severity,
+    });
+
+    if (rangesChanged) {
+      for (const dep of this.deployments.values()) {
+        const expMap = this.exposuresByDep.get(dep.deployment_id);
+        const pkgEntry = dep.packages.get(adv.pkgKey);
+        const holdsNow = pkgEntry !== undefined && versionInRanges(pkgEntry.parsed, adv.ranges);
+        const heldBefore = expMap.has(adv.advisory_id);
+        if (holdsNow && !heldBefore) {
+          expMap.set(adv.advisory_id, {
+            deployment_id: dep.deployment_id,
+            advisory_id: adv.advisory_id,
+            ecosystem: adv.ecosystem,
+            package: adv.package,
+            pkgKey: adv.pkgKey,
+            opened_day: body.day,
+          });
+        } else if (!holdsNow && heldBefore) {
+          expMap.delete(adv.advisory_id);
+        }
+      }
+    }
+    return adv;
+  }
+
+  handlePostAdvisoryWithdrawal(caller, advisoryId, idemKey, reqPath, canonicalBody, body) {
+    const cached = this.checkIdempotency(caller.callerKey, idemKey, reqPath, canonicalBody);
+    if (cached) return { status: cached.status, bodyJson: cached.bodyJson, walRecord: null };
+
+    if (body.day < this.highestDay) {
+      return this._refuseAndRecord(caller.callerKey, idemKey, reqPath, canonicalBody, 409, 'stale_time', 'Request day is older than highest accepted day');
+    }
+
+    const adv = this.advisories.get(advisoryId);
+    if (adv.withdrawn_day !== null) {
+      return this._refuseAndRecord(caller.callerKey, idemKey, reqPath, canonicalBody, 409, 'withdrawn', 'Advisory has already been withdrawn');
+    }
+
+    this._mutateAdvisoryWithdrawal(advisoryId, body.day);
+    const bodyJson = stringifyJson({ advisory: this.formatAdvisory(adv) });
+    this.recordIdempotency(caller.callerKey, idemKey, reqPath, canonicalBody, 200, bodyJson);
+
+    return {
+      status: 200,
+      bodyJson,
+      walRecord: {
+        op: 'withdraw',
+        advisory_id: advisoryId,
+        day: body.day,
+        caller_key: caller.callerKey,
+        idem_key: idemKey,
+        path: reqPath,
+        canonical_body: canonicalBody,
+        status: 200n,
+        response_json: bodyJson,
+      },
+    };
+  }
+
+  _mutateAdvisoryWithdrawal(advisoryId, day) {
+    const seq = this._advanceTimeAndSeq(day);
+    const adv = this.advisories.get(advisoryId);
+    adv.withdrawn_day = day;
+    adv.timeline.push({
+      type: 'withdraw',
+      day,
+      seq,
+      ranges: null,
+      severity: adv.severity,
+    });
+    for (const expMap of this.exposuresByDep.values()) {
+      expMap.delete(advisoryId);
     }
     return adv;
   }
@@ -817,11 +1095,17 @@ class State {
     }
 
     const adv = this.advisories.get(advisoryId);
+    if (adv.withdrawn_day !== null) {
+      return this._refuseAndRecord(caller.callerKey, idemKey, reqPath, canonicalBody, 409, 'withdrawn', 'Advisory has been withdrawn');
+    }
     if (adv.exploited_day !== null) {
       return this._refuseAndRecord(caller.callerKey, idemKey, reqPath, canonicalBody, 409, 'already_exploited', 'Advisory already flagged as exploited');
     }
+    if (body.since !== undefined && body.since < adv.published_day) {
+      return this._refuseAndRecord(caller.callerKey, idemKey, reqPath, canonicalBody, 409, 'before_publication', `'since' is earlier than advisory's published_day`);
+    }
 
-    this._mutateAdvisoryExploited(advisoryId, body.day);
+    this._mutateAdvisoryExploited(advisoryId, body.day, body.since);
     const bodyJson = stringifyJson({ advisory: this.formatAdvisory(adv) });
     this.recordIdempotency(caller.callerKey, idemKey, reqPath, canonicalBody, 200, bodyJson);
 
@@ -832,6 +1116,7 @@ class State {
         op: 'exploited',
         advisory_id: advisoryId,
         day: body.day,
+        since: body.since !== undefined ? body.since : null,
         caller_key: caller.callerKey,
         idem_key: idemKey,
         path: reqPath,
@@ -842,21 +1127,23 @@ class State {
     };
   }
 
-  _mutateAdvisoryExploited(advisoryId, day) {
-    if (day > this.highestDay) this.highestDay = day;
+  _mutateAdvisoryExploited(advisoryId, day, since) {
+    const seq = this._advanceTimeAndSeq(day);
     const adv = this.advisories.get(advisoryId);
-    adv.exploited_day = day;
+    adv.exploited_day = (since !== undefined && since !== null) ? since : day;
+    adv.exploited_seq = seq;
   }
 
   handlePostScan(caller, depId, idemKey, reqPath, canonicalBody, body) {
     const cached = this.checkIdempotency(caller.callerKey, idemKey, reqPath, canonicalBody);
     if (cached) return { status: cached.status, bodyJson: cached.bodyJson, walRecord: null };
 
-    if (body.day < this.highestDay) {
-      return this._refuseAndRecord(caller.callerKey, idemKey, reqPath, canonicalBody, 409, 'stale_time', 'Request day is older than highest accepted day');
+    // Stage 4 late scan window: up to 14 lower than highestDay, and >= minScanDay
+    if (body.day + LATE_SCAN_WINDOW < this.highestDay || body.day < this.minScanDay) {
+      return this._refuseAndRecord(caller.callerKey, idemKey, reqPath, canonicalBody, 409, 'stale_time', 'Scan day is outside allowed late scan window');
     }
 
-    // Verify all reported (ecosystem, package, version) have been released (by version equivalence; yanked allowed)
+    // Verify all reported (ecosystem, package, version) have been released (yanked allowed)
     for (let i = 0; i < body.packages.length; i++) {
       const p = body.packages[i];
       const pkgKey = makePkgKey(p.ecosystem, p.package);
@@ -893,12 +1180,19 @@ class State {
   }
 
   _mutateScan(depId, day, packagesList) {
-    if (day > this.highestDay) this.highestDay = day;
+    const prevHighest = this.highestDay;
+    const isLate = day < prevHighest;
+    if (isLate) {
+      this.observedLateScans += 1;
+      const delay = Number(prevHighest - day);
+      if (delay > this.maxObservedScanDelay) {
+        this.maxObservedScanDelay = delay;
+      }
+    }
+
+    const seq = this._advanceTimeAndSeq(day);
     const dep = this.deployments.get(depId);
     const expMap = this.exposuresByDep.get(depId);
-
-    const affectedPkgKeys = new Set();
-    for (const pkgKey of dep.packages.keys()) affectedPkgKeys.add(pkgKey);
 
     const newPkgMap = new Map();
     for (let i = 0; i < packagesList.length; i++) {
@@ -911,37 +1205,72 @@ class State {
         version: p.version,
         parsed,
       });
-      affectedPkgKeys.add(pkgKey);
     }
 
-    dep.packages = newPkgMap;
-    dep.last_scan_day = day;
-    dep.viaCache = null;
+    const ev = { day, seq, packages: newPkgMap };
+    const events = dep.scanEvents;
+    const isLatestForDep = events.length === 0 || day > events[events.length - 1].day ||
+      (day === events[events.length - 1].day && seq > events[events.length - 1].seq);
 
-    // Record end-of-day scan snapshot in scanHistory (overwrite if same day)
-    const hist = dep.scanHistory;
-    if (hist.length > 0 && hist[hist.length - 1].day === day) {
-      hist[hist.length - 1].packages = newPkgMap;
+    if (isLatestForDep) {
+      const affectedPkgKeys = new Set();
+      if (!isLate) {
+        for (const pkgKey of dep.packages.keys()) affectedPkgKeys.add(pkgKey);
+        for (const pkgKey of newPkgMap.keys()) affectedPkgKeys.add(pkgKey);
+      }
+
+      events.push(ev);
+      dep.packages = newPkgMap;
+      dep.last_scan_day = day;
+      dep.viaCache = null;
+
+      if (!isLate) {
+        // Fast path: scan is at current highestDay and newest for dep
+        for (const pkgKey of affectedPkgKeys) {
+          const advs = this.advisoriesByPkg.get(pkgKey);
+          if (!advs || advs.length === 0) continue;
+          const newEntry = newPkgMap.get(pkgKey);
+          for (let i = 0; i < advs.length; i++) {
+            const adv = advs[i];
+            if (adv.withdrawn_day !== null) continue;
+            const holdsNow = newEntry !== undefined && versionInRanges(newEntry.parsed, adv.ranges);
+            const heldBefore = expMap.has(adv.advisory_id);
+            if (holdsNow && !heldBefore) {
+              expMap.set(adv.advisory_id, {
+                deployment_id: depId,
+                advisory_id: adv.advisory_id,
+                ecosystem: adv.ecosystem,
+                package: adv.package,
+                pkgKey: adv.pkgKey,
+                opened_day: day,
+              });
+            } else if (!holdsNow && heldBefore) {
+              expMap.delete(adv.advisory_id);
+            }
+          }
+        }
+      } else {
+        // Late scan that happens to be newest for this deployment: advisories may have published/amended/withdrawn after `day`
+        this._reconcileDeploymentLiveExposures(dep);
+      }
     } else {
-      hist.push({ day, packages: newPkgMap });
-    }
-
-    // Reconcile exposures for every affected (ecosystem, package)
-    for (const pkgKey of affectedPkgKeys) {
-      const advs = this.advisoriesByPkg.get(pkgKey);
-      if (!advs || advs.length === 0) continue;
-      const newEntry = newPkgMap.get(pkgKey);
-      for (let i = 0; i < advs.length; i++) {
-        const adv = advs[i];
-        const holdsNow = newEntry !== undefined && versionInRanges(newEntry.parsed, adv.ranges);
-        const heldBefore = expMap.has(adv.advisory_id);
-        if (holdsNow && !heldBefore) {
-          this._openExposure(depId, adv, day);
-        } else if (!holdsNow && heldBefore) {
-          this._closeExposure(depId, adv.advisory_id, day);
+      // Truly out-of-order late scan (earlier than dep's latest scan): insert in (day ASC, seq ASC) order
+      let lo = 0;
+      let hi = events.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const m = events[mid];
+        if (m.day < day || (m.day === day && m.seq < seq)) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
         }
       }
+      events.splice(lo, 0, ev);
+      // dep.packages and dep.last_scan_day remain unchanged, but opened_day of live exposures may have changed!
+      this._reconcileDeploymentLiveExposures(dep);
     }
+
     return dep;
   }
 
@@ -977,7 +1306,7 @@ class State {
   }
 
   _mutateChange(depId, body) {
-    if (body.day > this.highestDay) this.highestDay = body.day;
+    const seq = this._advanceTimeAndSeq(body.day);
     const dep = this.deployments.get(depId);
     if (body.criticality !== undefined && body.criticality !== null) {
       dep.criticality = Number(body.criticality);
@@ -986,18 +1315,82 @@ class State {
       dep.windows = body.windows.map((w) => Number(w));
       dep.windowMask = windowsToMask(dep.windows);
     }
-    const ch = dep.configHistory;
-    if (ch.length > 0 && ch[ch.length - 1].day === body.day) {
-      ch[ch.length - 1].criticality = dep.criticality;
-      ch[ch.length - 1].windows = dep.windows.slice();
-    } else {
-      ch.push({
-        day: body.day,
-        criticality: dep.criticality,
-        windows: dep.windows.slice(),
-      });
-    }
+    dep.configEvents.push({
+      day: body.day,
+      seq,
+      criticality: dep.criticality,
+      windows: dep.windows.slice(),
+    });
     return dep;
+  }
+
+  handlePostAcceptance(caller, idemKey, reqPath, canonicalBody, body) {
+    const cached = this.checkIdempotency(caller.callerKey, idemKey, reqPath, canonicalBody);
+    if (cached) return { status: cached.status, bodyJson: cached.bodyJson, walRecord: null };
+
+    if (body.day < this.highestDay) {
+      return this._refuseAndRecord(caller.callerKey, idemKey, reqPath, canonicalBody, 409, 'stale_time', 'Request day is older than highest accepted day');
+    }
+
+    const dep = this.deployments.get(body.deployment_id);
+    if (!dep || (caller.role === 'team' && dep.team_id !== caller.teamId)) {
+      return this._refuseAndRecord(caller.callerKey, idemKey, reqPath, canonicalBody, 404, 'not_found', `Unknown deployment '${body.deployment_id}'`);
+    }
+
+    const expMap = this.exposuresByDep.get(dep.deployment_id);
+    if (!expMap || !expMap.has(body.advisory_id)) {
+      return this._refuseAndRecord(caller.callerKey, idemKey, reqPath, canonicalBody, 409, 'not_exposed', `Deployment '${body.deployment_id}' has no open exposure to '${body.advisory_id}'`);
+    }
+
+    this._mutateAcceptance(body);
+    const bodyJson = stringifyJson({
+      acceptance: {
+        deployment_id: body.deployment_id,
+        advisory_id: body.advisory_id,
+        from: body.day,
+        until: body.until,
+      },
+    });
+    this.recordIdempotency(caller.callerKey, idemKey, reqPath, canonicalBody, 201, bodyJson);
+
+    return {
+      status: 201,
+      bodyJson,
+      walRecord: {
+        op: 'acceptance',
+        deployment_id: body.deployment_id,
+        advisory_id: body.advisory_id,
+        from: body.day,
+        until: body.until,
+        day: body.day,
+        caller_key: caller.callerKey,
+        idem_key: idemKey,
+        path: reqPath,
+        canonical_body: canonicalBody,
+        status: 201n,
+        response_json: bodyJson,
+      },
+    };
+  }
+
+  _mutateAcceptance(body) {
+    const fromDay = body.from !== undefined ? body.from : body.day;
+    const seq = this._advanceTimeAndSeq(fromDay);
+    let depAcc = this.acceptancesByDep.get(body.deployment_id);
+    if (!depAcc) {
+      depAcc = new Map();
+      this.acceptancesByDep.set(body.deployment_id, depAcc);
+    }
+    let list = depAcc.get(body.advisory_id);
+    if (!list) {
+      list = [];
+      depAcc.set(body.advisory_id, list);
+    }
+    list.push({
+      from: fromDay,
+      until: body.until,
+      seq,
+    });
   }
 
   handlePostPlan(caller, idemKey, reqPath, canonicalBody, body) {
@@ -1044,13 +1437,37 @@ class State {
   }
 
   _mutatePlan(day, slots, upgrades) {
-    if (day > this.highestDay) this.highestDay = day;
+    this._advanceTimeAndSeq(day);
     const planObj = { day, slots: Number(slots), upgrades };
     this.plansByDay.set(day.toString(), planObj);
     this.planHistory.push({ day, slots: Number(slots) });
   }
 
   // --- Read operations ---
+
+  _buildActiveAdvisoriesByPkgAt(asOf, cutoffSeq) {
+    const byPkg = new Map();
+    for (const adv of this.advisories.values()) {
+      const aIdx = findLastEventIdx(adv.timeline, asOf, cutoffSeq);
+      if (aIdx < 0) continue;
+      const ev = adv.timeline[aIdx];
+      if (ev.type === 'withdraw') continue;
+      const exploited = adv.exploited_day !== null && adv.exploited_seq <= cutoffSeq && adv.exploited_day <= asOf;
+      let list = byPkg.get(adv.pkgKey);
+      if (!list) {
+        list = [];
+        byPkg.set(adv.pkgKey, list);
+      }
+      list.push({
+        adv,
+        aIdx,
+        ranges: ev.ranges,
+        severity: ev.severity,
+        exploited,
+      });
+    }
+    return byPkg;
+  }
 
   handleGetExposures(caller, query) {
     let targetDeps;
@@ -1073,8 +1490,10 @@ class State {
     const limit = query.limit;
     const ecoFilter = query.ecosystem;
     const asOf = query.as_of;
+    const known = query.known;
     const isHistorical = asOf !== null && asOf < this.highestDay;
     const effectiveDay = isHistorical ? asOf : this.highestDay;
+    const cutoffSeq = isHistorical ? this.getCutoffSeq(known) : Infinity;
 
     const result = [];
     let hasMore = false;
@@ -1108,6 +1527,8 @@ class State {
           }
           const adv = this.advisories.get(advId);
           const pkgEntry = dep.packages.get(exp.pkgKey);
+          const fixBy = exp.opened_day + slaOffset(adv.severity);
+          const acceptedUntil = this.getAcceptedUntil(dep.deployment_id, advId, effectiveDay, Infinity);
           result.push({
             deployment_id: dep.deployment_id,
             advisory_id: advId,
@@ -1116,19 +1537,21 @@ class State {
             version: pkgEntry.version,
             via: viaMap.get(exp.pkgKey) || [],
             opened_day: exp.opened_day,
-            fix_by: exp.fix_by,
+            fix_by: fixBy,
             exploited: adv.exploited_day !== null && adv.exploited_day <= effectiveDay,
-            overdue: effectiveDay > exp.fix_by,
+            overdue: acceptedUntil === null && effectiveDay > fixBy,
+            accepted_until: acceptedUntil,
           });
         }
       }
-    } else {
-      outerHist:
+    } else if (this.baseImportDay !== null && asOf < this.baseImportDay && this.baseExposureHistory !== null) {
+      // Pre-import historical read from upgraded Stage 3 exposure_history
+      outerBaseHist:
       for (let i = 0; i < targetDeps.length; i++) {
         const dep = targetDeps[i];
         if (after && cmpStr(dep.deployment_id, after.deployment_id) < 0) continue;
 
-        const histMap = this.exposureHistoryByDep.get(dep.deployment_id);
+        const histMap = this.baseExposureHistory.get(dep.deployment_id);
         if (!histMap || histMap.size === 0) continue;
 
         const advIds = Array.from(histMap.keys()).sort(cmpStr);
@@ -1147,14 +1570,19 @@ class State {
 
           if (result.length >= limit) {
             hasMore = true;
-            break outerHist;
+            break outerBaseHist;
           }
           if (scanAt === null) {
-            scanAt = findLastByDay(dep.scanHistory, asOf);
+            const sIdx = findLastEventIdx(dep.scanEvents, asOf, 0);
+            scanAt = sIdx >= 0 ? dep.scanEvents[sIdx] : null;
             viaMap = this.computeViaMap(scanAt ? scanAt.packages : null);
           }
           const adv = this.advisories.get(advId);
           const pkgEntry = scanAt.packages.get(iv.pkgKey);
+          const initSev = adv.timeline[0].severity;
+          const fixBy = iv.opened_day + slaOffset(initSev);
+          const acceptedUntil = this.getAcceptedUntil(dep.deployment_id, advId, asOf, cutoffSeq);
+          const exploited = adv.exploited_day !== null && adv.exploited_seq <= cutoffSeq && adv.exploited_day <= asOf;
           result.push({
             deployment_id: dep.deployment_id,
             advisory_id: advId,
@@ -1163,9 +1591,71 @@ class State {
             version: pkgEntry.version,
             via: viaMap.get(iv.pkgKey) || [],
             opened_day: iv.opened_day,
-            fix_by: iv.fix_by,
-            exploited: adv.exploited_day !== null && adv.exploited_day <= asOf,
-            overdue: asOf > iv.fix_by,
+            fix_by: fixBy,
+            exploited,
+            overdue: acceptedUntil === null && asOf > fixBy,
+            accepted_until: acceptedUntil,
+          });
+        }
+      }
+    } else {
+      // Exact Stage 4 moment-based historical query at (asOf, cutoffSeq)
+      const activeAdvsByPkg = this._buildActiveAdvisoriesByPkgAt(asOf, cutoffSeq);
+
+      outerHist:
+      for (let i = 0; i < targetDeps.length; i++) {
+        const dep = targetDeps[i];
+        if (after && cmpStr(dep.deployment_id, after.deployment_id) < 0) continue;
+
+        const sIdx = findLastEventIdx(dep.scanEvents, asOf, cutoffSeq);
+        if (sIdx < 0) continue;
+        const scanAt = dep.scanEvents[sIdx];
+        if (scanAt.packages.size === 0) continue;
+
+        const sameDepAsAfter = after !== null && dep.deployment_id === after.deployment_id;
+        const matches = [];
+
+        for (const [pkgKey, pkgEntry] of scanAt.packages.entries()) {
+          if (ecoFilter !== null && pkgEntry.ecosystem !== ecoFilter) continue;
+          const advList = activeAdvsByPkg.get(pkgKey);
+          if (!advList) continue;
+          for (let a = 0; a < advList.length; a++) {
+            const info = advList[a];
+            if (sameDepAsAfter && cmpStr(info.adv.advisory_id, after.advisory_id) <= 0) continue;
+            if (versionInRanges(pkgEntry.parsed, info.ranges)) {
+              matches.push({ info, pkgEntry });
+            }
+          }
+        }
+        if (matches.length === 0) continue;
+        matches.sort((a, b) => cmpStr(a.info.adv.advisory_id, b.info.adv.advisory_id));
+
+        let viaMap = null;
+        for (let m = 0; m < matches.length; m++) {
+          if (result.length >= limit) {
+            hasMore = true;
+            break outerHist;
+          }
+          if (viaMap === null) {
+            viaMap = this.computeViaMap(scanAt.packages);
+          }
+          const { info, pkgEntry } = matches[m];
+          const adv = info.adv;
+          const openedDay = this._computeOpenedDayAt(dep, adv, asOf, cutoffSeq, sIdx, info.aIdx);
+          const fixBy = openedDay + slaOffset(info.severity);
+          const acceptedUntil = this.getAcceptedUntil(dep.deployment_id, adv.advisory_id, asOf, cutoffSeq);
+          result.push({
+            deployment_id: dep.deployment_id,
+            advisory_id: adv.advisory_id,
+            ecosystem: adv.ecosystem,
+            package: adv.package,
+            version: pkgEntry.version,
+            via: viaMap.get(adv.pkgKey) || [],
+            opened_day: openedDay,
+            fix_by: fixBy,
+            exploited: info.exploited,
+            overdue: acceptedUntil === null && asOf > fixBy,
+            accepted_until: acceptedUntil,
           });
         }
       }
@@ -1174,9 +1664,11 @@ class State {
     return stringifyJson({ exposures: result, has_more: hasMore });
   }
 
-  handleGetSummary(asOf = null) {
+  handleGetSummary(asOf = null, known = null) {
     const isHistorical = asOf !== null && asOf < this.highestDay;
     const d = isHistorical ? asOf : this.highestDay;
+    const cutoffSeq = isHistorical ? this.getCutoffSeq(known) : Infinity;
+
     let openExposures = 0;
     let overdue = 0;
     let exploitedOpen = 0;
@@ -1190,18 +1682,22 @@ class State {
         for (const exp of expMap.values()) {
           const adv = this.advisories.get(exp.advisory_id);
           openExposures++;
-          const isOverdue = d > exp.fix_by;
+          const acceptedUntil = this.getAcceptedUntil(depId, exp.advisory_id, d, Infinity);
+          const fixBy = exp.opened_day + slaOffset(adv.severity);
+          const isOverdue = acceptedUntil === null && d > fixBy;
           const isExploited = adv.exploited_day !== null && adv.exploited_day <= d;
           if (isOverdue) overdue++;
           if (isExploited) exploitedOpen++;
-          let w = crit * BigInt(adv.severity);
-          if (isExploited) w *= 10n;
-          if (isOverdue) w *= 5n;
-          risk += w;
+          if (acceptedUntil === null) {
+            let w = crit * BigInt(adv.severity);
+            if (isExploited) w *= 10n;
+            if (isOverdue) w *= 5n;
+            risk += w;
+          }
         }
       }
-    } else {
-      for (const [depId, histMap] of this.exposureHistoryByDep.entries()) {
+    } else if (this.baseImportDay !== null && d < this.baseImportDay && this.baseExposureHistory !== null) {
+      for (const [depId, histMap] of this.baseExposureHistory.entries()) {
         if (histMap.size === 0) continue;
         const dep = this.deployments.get(depId);
         let crit = null;
@@ -1209,19 +1705,60 @@ class State {
           const iv = findActiveIntervalAt(intervals, d);
           if (!iv) continue;
           if (crit === null) {
-            const cfg = findLastByDay(dep.configHistory, d);
-            crit = BigInt(cfg ? cfg.criticality : dep.criticality);
+            const cIdx = findLastEventIdx(dep.configEvents, d, 0);
+            crit = BigInt(cIdx >= 0 ? dep.configEvents[cIdx].criticality : dep.criticality);
           }
           const adv = this.advisories.get(iv.advisory_id);
+          const initSev = adv.timeline[0].severity;
+          const fixBy = iv.opened_day + slaOffset(initSev);
+          const acceptedUntil = this.getAcceptedUntil(depId, iv.advisory_id, d, cutoffSeq);
           openExposures++;
-          const isOverdue = d > iv.fix_by;
-          const isExploited = adv.exploited_day !== null && adv.exploited_day <= d;
+          const isOverdue = acceptedUntil === null && d > fixBy;
+          const isExploited = adv.exploited_day !== null && adv.exploited_seq <= cutoffSeq && adv.exploited_day <= d;
           if (isOverdue) overdue++;
           if (isExploited) exploitedOpen++;
-          let w = crit * BigInt(adv.severity);
-          if (isExploited) w *= 10n;
-          if (isOverdue) w *= 5n;
-          risk += w;
+          if (acceptedUntil === null) {
+            let w = crit * BigInt(initSev);
+            if (isExploited) w *= 10n;
+            if (isOverdue) w *= 5n;
+            risk += w;
+          }
+        }
+      }
+    } else {
+      const activeAdvsByPkg = this._buildActiveAdvisoriesByPkgAt(d, cutoffSeq);
+      for (const dep of this.deployments.values()) {
+        const sIdx = findLastEventIdx(dep.scanEvents, d, cutoffSeq);
+        if (sIdx < 0) continue;
+        const scanAt = dep.scanEvents[sIdx];
+        if (scanAt.packages.size === 0) continue;
+        let crit = null;
+
+        for (const [pkgKey, pkgEntry] of scanAt.packages.entries()) {
+          const advList = activeAdvsByPkg.get(pkgKey);
+          if (!advList) continue;
+          for (let a = 0; a < advList.length; a++) {
+            const info = advList[a];
+            if (!versionInRanges(pkgEntry.parsed, info.ranges)) continue;
+            if (crit === null) {
+              const cIdx = findLastEventIdx(dep.configEvents, d, cutoffSeq);
+              crit = BigInt(cIdx >= 0 ? dep.configEvents[cIdx].criticality : dep.criticality);
+            }
+            const adv = info.adv;
+            const acceptedUntil = this.getAcceptedUntil(dep.deployment_id, adv.advisory_id, d, cutoffSeq);
+            openExposures++;
+            if (info.exploited) exploitedOpen++;
+            if (acceptedUntil === null) {
+              const openedDay = this._computeOpenedDayAt(dep, adv, d, cutoffSeq, sIdx, info.aIdx);
+              const fixBy = openedDay + slaOffset(info.severity);
+              const isOverdue = d > fixBy;
+              if (isOverdue) overdue++;
+              let w = crit * BigInt(info.severity);
+              if (info.exploited) w *= 10n;
+              if (isOverdue) w *= 5n;
+              risk += w;
+            }
+          }
         }
       }
     }
@@ -1295,8 +1832,20 @@ class State {
         });
         this.recordIdempotency(rec.caller_key, rec.idem_key, rec.path, rec.canonical_body, Number(rec.status), rec.response_json);
         break;
+      case 'amend':
+        this._mutateAdvisoryAmendment(rec.advisory_id, {
+          day: rec.day,
+          ranges: rec.ranges !== null ? rec.ranges : undefined,
+          severity: rec.severity !== null ? Number(rec.severity) : undefined,
+        });
+        this.recordIdempotency(rec.caller_key, rec.idem_key, rec.path, rec.canonical_body, Number(rec.status), rec.response_json);
+        break;
+      case 'withdraw':
+        this._mutateAdvisoryWithdrawal(rec.advisory_id, rec.day);
+        this.recordIdempotency(rec.caller_key, rec.idem_key, rec.path, rec.canonical_body, Number(rec.status), rec.response_json);
+        break;
       case 'exploited':
-        this._mutateAdvisoryExploited(rec.advisory_id, rec.day);
+        this._mutateAdvisoryExploited(rec.advisory_id, rec.day, rec.since !== null && rec.since !== undefined ? rec.since : undefined);
         this.recordIdempotency(rec.caller_key, rec.idem_key, rec.path, rec.canonical_body, Number(rec.status), rec.response_json);
         break;
       case 'scan':
@@ -1308,6 +1857,16 @@ class State {
           day: rec.day,
           criticality: rec.criticality !== null ? Number(rec.criticality) : undefined,
           windows: rec.windows !== null ? rec.windows.map((w) => Number(w)) : undefined,
+        });
+        this.recordIdempotency(rec.caller_key, rec.idem_key, rec.path, rec.canonical_body, Number(rec.status), rec.response_json);
+        break;
+      case 'acceptance':
+        this._mutateAcceptance({
+          deployment_id: rec.deployment_id,
+          advisory_id: rec.advisory_id,
+          from: rec.from,
+          until: rec.until,
+          day: rec.day,
         });
         this.recordIdempotency(rec.caller_key, rec.idem_key, rec.path, rec.canonical_body, Number(rec.status), rec.response_json);
         break;
@@ -1331,17 +1890,19 @@ class State {
     const deployments = sortedDeps.map((d) => ({
       deployment_id: d.deployment_id,
       team_id: d.team_id,
-      criticality: d.criticality,
-      windows: d.windows.slice(),
+      criticality: BigInt(d.criticality),
+      windows: d.windows.map((w) => BigInt(w)),
       packages: this._formatPackagesMap(d.packages),
       last_scan_day: d.last_scan_day,
-      config_history: d.configHistory.map((c) => ({
+      config_events: d.configEvents.map((c) => ({
         day: c.day,
+        seq: BigInt(c.seq),
         criticality: BigInt(c.criticality),
         windows: c.windows.map((w) => BigInt(w)),
       })),
-      scan_history: d.scanHistory.map((s) => ({
+      scan_events: d.scanEvents.map((s) => ({
         day: s.day,
+        seq: BigInt(s.seq),
         packages: this._formatPackagesMap(s.packages),
       })),
     }));
@@ -1376,26 +1937,83 @@ class State {
 
     const advisories = Array.from(this.advisories.values())
       .sort((a, b) => cmpStr(a.advisory_id, b.advisory_id))
-      .map((a) => this.formatAdvisory(a));
+      .map((a) => ({
+        advisory_id: a.advisory_id,
+        ecosystem: a.ecosystem,
+        package: a.package,
+        ranges: a.ranges.map((r) => ({ introduced: r.introduced, fixed: r.fixed })),
+        severity: BigInt(a.severity),
+        likelihood: BigInt(a.likelihood),
+        published_day: a.published_day,
+        exploited_day: a.exploited_day,
+        exploited_seq: a.exploited_seq !== null ? BigInt(a.exploited_seq) : null,
+        amended_day: a.amended_day,
+        withdrawn_day: a.withdrawn_day,
+        timeline: a.timeline.map((t) => ({
+          type: t.type,
+          day: t.day,
+          seq: BigInt(t.seq),
+          ranges: t.ranges ? t.ranges.map((r) => ({ introduced: r.introduced, fixed: r.fixed })) : null,
+          severity: BigInt(t.severity),
+        })),
+      }));
 
-    const exposureHistory = [];
-    const depIds = Array.from(this.exposureHistoryByDep.keys()).sort(cmpStr);
-    for (const depId of depIds) {
-      const histMap = this.exposureHistoryByDep.get(depId);
-      const advIds = Array.from(histMap.keys()).sort(cmpStr);
+    const acceptances = [];
+    for (const d of sortedDeps) {
+      const depAcc = this.acceptancesByDep.get(d.deployment_id);
+      if (!depAcc || depAcc.size === 0) continue;
+      const advIds = Array.from(depAcc.keys()).sort(cmpStr);
       for (const advId of advIds) {
-        const intervals = histMap.get(advId);
-        for (let i = 0; i < intervals.length; i++) {
-          const iv = intervals[i];
-          exposureHistory.push({
-            deployment_id: iv.deployment_id,
-            advisory_id: iv.advisory_id,
-            ecosystem: iv.ecosystem,
-            package: iv.package,
-            opened_day: iv.opened_day,
-            fix_by: iv.fix_by,
-            closed_day: iv.closed_day,
+        const list = depAcc.get(advId);
+        for (let i = 0; i < list.length; i++) {
+          const a = list[i];
+          acceptances.push({
+            deployment_id: d.deployment_id,
+            advisory_id: advId,
+            from: a.from,
+            until: a.until,
+            seq: BigInt(a.seq),
           });
+        }
+      }
+    }
+
+    const baseOpenExposures = [];
+    if (this.baseOpenExposures) {
+      const depIds = Array.from(this.baseOpenExposures.keys()).sort(cmpStr);
+      for (const depId of depIds) {
+        const m = this.baseOpenExposures.get(depId);
+        const advIds = Array.from(m.keys()).sort(cmpStr);
+        for (const advId of advIds) {
+          baseOpenExposures.push({
+            deployment_id: depId,
+            advisory_id: advId,
+            opened_day: m.get(advId),
+          });
+        }
+      }
+    }
+
+    const baseExposureHistory = [];
+    if (this.baseExposureHistory) {
+      const depIds = Array.from(this.baseExposureHistory.keys()).sort(cmpStr);
+      for (const depId of depIds) {
+        const histMap = this.baseExposureHistory.get(depId);
+        const advIds = Array.from(histMap.keys()).sort(cmpStr);
+        for (const advId of advIds) {
+          const intervals = histMap.get(advId);
+          for (let i = 0; i < intervals.length; i++) {
+            const iv = intervals[i];
+            baseExposureHistory.push({
+              deployment_id: iv.deployment_id,
+              advisory_id: iv.advisory_id,
+              ecosystem: iv.ecosystem,
+              package: iv.package,
+              opened_day: iv.opened_day,
+              fix_by: iv.fix_by,
+              closed_day: iv.closed_day,
+            });
+          }
         }
       }
     }
@@ -1434,6 +2052,14 @@ class State {
     return {
       highest_day: this.highestDay,
       min_as_of_day: this.minAsOfDay,
+      min_known_day: this.minKnownDay,
+      min_scan_day: this.minScanDay,
+      base_import_day: this.baseImportDay,
+      next_seq: BigInt(this.nextSeq),
+      day_transitions: this.dayTransitions.map((t) => ({
+        day: t.day,
+        before_seq: BigInt(t.beforeSeq),
+      })),
       feed_token: this.feedToken,
       scanner_token: this.scannerToken,
       ops_token: this.opsToken,
@@ -1443,7 +2069,9 @@ class State {
       freezes,
       releases,
       advisories,
-      exposure_history: exposureHistory,
+      acceptances,
+      base_open_exposures: baseOpenExposures,
+      base_exposure_history: baseExposureHistory,
       plans,
       idempotency,
     };
@@ -1451,9 +2079,9 @@ class State {
 
   toExportJson() {
     const data = this.toDataObj();
-    const checksum = computeExportChecksum(EXPORT_FORMAT_V3, data);
+    const checksum = computeExportChecksum(EXPORT_FORMAT_V4, data);
     return stringifyJson({
-      format: EXPORT_FORMAT_V3,
+      format: EXPORT_FORMAT_V4,
       checksum,
       data,
     });
@@ -1536,12 +2164,15 @@ class State {
     return pkgMap;
   }
 
-  // Stage 3 native data loader
+  // Stage 4 native data loader
   loadDataObj(data) {
     const DATA_KEYS = new Set([
-      'highest_day', 'min_as_of_day', 'feed_token', 'scanner_token', 'ops_token',
+      'highest_day', 'min_as_of_day', 'min_known_day', 'min_scan_day',
+      'base_import_day', 'next_seq', 'day_transitions',
+      'feed_token', 'scanner_token', 'ops_token',
       'teams', 'used_tokens', 'deployments', 'freezes', 'releases',
-      'advisories', 'exposure_history', 'plans', 'idempotency',
+      'advisories', 'acceptances', 'base_open_exposures', 'base_exposure_history',
+      'plans', 'idempotency',
     ]);
     assertAllowedKeys(data, DATA_KEYS, 'state data');
     for (const k of DATA_KEYS) {
@@ -1550,9 +2181,359 @@ class State {
 
     this._loadCommonHeader(data);
     this.minAsOfDay = validateDay(data.min_as_of_day, 'min_as_of_day');
+    this.minKnownDay = validateDay(data.min_known_day, 'min_known_day');
+    this.minScanDay = validateDay(data.min_scan_day, 'min_scan_day');
+    this.baseImportDay = data.base_import_day === null ? null : validateDay(data.base_import_day, 'base_import_day');
+    if (this.minAsOfDay > this.highestDay || this.minKnownDay > this.highestDay || this.minScanDay > this.highestDay) {
+      failValidation('Minimum day bounds cannot exceed highest_day');
+    }
+    const nextSeqBig = validateDay(data.next_seq, 'next_seq');
+    if (nextSeqBig > BigInt(Number.MAX_SAFE_INTEGER)) failValidation('next_seq overflow');
+    this.nextSeq = Number(nextSeqBig);
+
+    if (!Array.isArray(data.day_transitions)) failValidation('day_transitions must be array');
+    const dtKeySet = new Set(['day', 'before_seq']);
+    let prevDtDay = -1n;
+    for (let i = 0; i < data.day_transitions.length; i++) {
+      const t = data.day_transitions[i];
+      assertAllowedKeys(t, dtKeySet, `day_transitions[${i}]`);
+      const d = validateDay(t.day, 'day');
+      const bs = validateDay(t.before_seq, 'before_seq');
+      if (d <= prevDtDay || bs > nextSeqBig) failValidation('Invalid day_transitions ordering');
+      prevDtDay = d;
+      this.dayTransitions.push({ day: d, beforeSeq: Number(bs) });
+    }
+
+    // Releases
+    if (!Array.isArray(data.releases)) failValidation('releases must be array');
+    const relKeySet = new Set(['ecosystem', 'package', 'version', 'day', 'yanked_day', 'requires']);
+    for (let i = 0; i < data.releases.length; i++) {
+      const r = data.releases[i];
+      assertAllowedKeys(r, relKeySet, `releases[${i}]`);
+      const eco = validateEcosystem(r.ecosystem, `releases[${i}].ecosystem`);
+      const pkg = validatePackageName(r.package, `releases[${i}].package`);
+      const { version, parsed } = validateVersion(eco, r.version, `releases[${i}].version`);
+      const day = validateDay(r.day, `releases[${i}].day`);
+      const yankedDay = r.yanked_day === null ? null : validateDay(r.yanked_day, `releases[${i}].yanked_day`);
+      const reqsValidated = validateRequires(eco, pkg, r.requires, `releases[${i}].requires`);
+      const compiledReqs = compileRequires(eco, reqsValidated);
+      if (compiledReqs.length > 0) this.hasAnyRequirements = true;
+      const pkgKey = makePkgKey(eco, pkg);
+      let pkgMap = this.releasesByPkg.get(pkgKey);
+      if (!pkgMap) {
+        pkgMap = new Map();
+        this.releasesByPkg.set(pkgKey, pkgMap);
+      }
+      if (pkgMap.has(parsed.canonKey)) failValidation(`Duplicate release ${eco} ${pkg}@${version}`);
+      pkgMap.set(parsed.canonKey, {
+        ecosystem: eco,
+        package: pkg,
+        version,
+        parsed,
+        canonKey: parsed.canonKey,
+        day,
+        yanked_day: yankedDay,
+        requires: compiledReqs,
+      });
+      this.releasesDirty.add(pkgKey);
+    }
+
+    // Deployments
+    if (!Array.isArray(data.deployments)) failValidation('deployments must be array');
+    const depKeySet = new Set([
+      'deployment_id', 'team_id', 'criticality', 'windows',
+      'packages', 'last_scan_day', 'config_events', 'scan_events',
+    ]);
+    const cfgKeySet = new Set(['day', 'seq', 'criticality', 'windows']);
+    const scanEvKeySet = new Set(['day', 'seq', 'packages']);
+
+    for (let i = 0; i < data.deployments.length; i++) {
+      const d = data.deployments[i];
+      assertAllowedKeys(d, depKeySet, `deployments[${i}]`);
+      const depId = validateId(d.deployment_id, `deployments[${i}].deployment_id`);
+      const teamId = validateId(d.team_id, `deployments[${i}].team_id`);
+      if (this.deployments.has(depId)) failValidation(`Duplicate deployment '${depId}'`);
+      if (!this.teams.has(teamId)) failValidation(`Unknown team '${teamId}' for deployment '${depId}'`);
+      const criticality = validateIntRange(d.criticality, 1, 5, `deployments[${i}].criticality`);
+      const windows = validateWindows(d.windows, `deployments[${i}].windows`);
+      const pkgMap = this._parsePackageListStrict(d.packages, `deployments[${i}].packages`);
+      const lastScanDay = d.last_scan_day === null ? null : validateDay(d.last_scan_day, 'last_scan_day');
+
+      if (!Array.isArray(d.config_events) || d.config_events.length === 0) {
+        failValidation(`deployments[${i}].config_events must be non-empty array`);
+      }
+      const configEvents = [];
+      for (let j = 0; j < d.config_events.length; j++) {
+        const ch = d.config_events[j];
+        assertAllowedKeys(ch, cfgKeySet, `deployments[${i}].config_events[${j}]`);
+        const day = validateDay(ch.day, 'day');
+        const seq = Number(validateDay(ch.seq, 'seq'));
+        const cCrit = validateIntRange(ch.criticality, 1, 5, 'criticality');
+        const cWin = validateWindows(ch.windows, 'windows');
+        configEvents.push({ day, seq, criticality: cCrit, windows: cWin });
+      }
+
+      if (!Array.isArray(d.scan_events)) failValidation(`deployments[${i}].scan_events must be array`);
+      const scanEvents = [];
+      for (let j = 0; j < d.scan_events.length; j++) {
+        const sh = d.scan_events[j];
+        assertAllowedKeys(sh, scanEvKeySet, `deployments[${i}].scan_events[${j}]`);
+        const day = validateDay(sh.day, 'day');
+        const seq = Number(validateDay(sh.seq, 'seq'));
+        const sPkgMap = this._parsePackageListStrict(sh.packages, `deployments[${i}].scan_events[${j}].packages`);
+        scanEvents.push({ day, seq, packages: sPkgMap });
+      }
+      scanEvents.sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : a.seq - b.seq));
+
+      this.deployments.set(depId, {
+        deployment_id: depId,
+        team_id: teamId,
+        criticality,
+        windows,
+        windowMask: windowsToMask(windows),
+        packages: pkgMap,
+        freezes: [],
+        last_scan_day: lastScanDay,
+        configEvents,
+        scanEvents,
+        viaCache: null,
+      });
+      this.exposuresByDep.set(depId, new Map());
+      this.acceptancesByDep.set(depId, new Map());
+    }
+
+    // Freezes
+    if (!Array.isArray(data.freezes)) failValidation('freezes must be array');
+    const freezeKeySet = new Set(['deployment_id', 'from', 'until', 'day']);
+    for (let i = 0; i < data.freezes.length; i++) {
+      const f = data.freezes[i];
+      assertAllowedKeys(f, freezeKeySet, `freezes[${i}]`);
+      const depId = validateId(f.deployment_id, `freezes[${i}].deployment_id`);
+      const dep = this.deployments.get(depId);
+      if (!dep) failValidation(`Freeze references unknown deployment '${depId}'`);
+      const day = validateDay(f.day, `freezes[${i}].day`);
+      const from = validateDay(f.from, `freezes[${i}].from`);
+      const until = validateDay(f.until, `freezes[${i}].until`);
+      if (from < day || until < from) failValidation(`Invalid freeze range in freezes[${i}]`);
+      dep.freezes.push({ deployment_id: depId, from, until, day });
+    }
+
+    // Advisories
+    if (!Array.isArray(data.advisories)) failValidation('advisories must be array');
+    const advKeySet = new Set([
+      'advisory_id', 'ecosystem', 'package', 'ranges', 'severity', 'likelihood',
+      'published_day', 'exploited_day', 'exploited_seq', 'amended_day', 'withdrawn_day', 'timeline',
+    ]);
+    const tlKeySet = new Set(['type', 'day', 'seq', 'ranges', 'severity']);
+    for (let i = 0; i < data.advisories.length; i++) {
+      const a = data.advisories[i];
+      assertAllowedKeys(a, advKeySet, `advisories[${i}]`);
+      const advId = validateId(a.advisory_id, `advisories[${i}].advisory_id`);
+      if (this.advisories.has(advId)) failValidation(`Duplicate advisory '${advId}'`);
+      const eco = validateEcosystem(a.ecosystem, `advisories[${i}].ecosystem`);
+      const pkg = validatePackageName(a.package, `advisories[${i}].package`);
+      if (!Array.isArray(a.ranges) || a.ranges.length < 1 || a.ranges.length > 10) {
+        failValidation(`Invalid ranges for advisory '${advId}'`);
+      }
+      const ranges = a.ranges.map((r, idx) => validateRange(eco, r, idx));
+      const severity = validateIntRange(a.severity, 0, 100, 'severity');
+      const likelihood = validateIntRange(a.likelihood, 0, 1000, 'likelihood');
+      const publishedDay = validateDay(a.published_day, 'published_day');
+      const exploitedDay = a.exploited_day === null ? null : validateDay(a.exploited_day, 'exploited_day');
+      const exploitedSeq = a.exploited_seq === null ? null : Number(validateDay(a.exploited_seq, 'exploited_seq'));
+      const amendedDay = a.amended_day === null ? null : validateDay(a.amended_day, 'amended_day');
+      const withdrawnDay = a.withdrawn_day === null ? null : validateDay(a.withdrawn_day, 'withdrawn_day');
+
+      if (!Array.isArray(a.timeline) || a.timeline.length === 0) {
+        failValidation(`Invalid timeline for advisory '${advId}'`);
+      }
+      const timeline = [];
+      for (let j = 0; j < a.timeline.length; j++) {
+        const te = a.timeline[j];
+        assertAllowedKeys(te, tlKeySet, `advisories[${i}].timeline[${j}]`);
+        if (te.type !== 'publish' && te.type !== 'amend' && te.type !== 'withdraw') {
+          failValidation(`Invalid timeline event type in advisories[${i}].timeline[${j}]`);
+        }
+        const tDay = validateDay(te.day, 'day');
+        const tSeq = Number(validateDay(te.seq, 'seq'));
+        const tSev = validateIntRange(te.severity, 0, 100, 'severity');
+        let tRanges = null;
+        if (te.type !== 'withdraw') {
+          if (!Array.isArray(te.ranges) || te.ranges.length < 1 || te.ranges.length > 10) {
+            failValidation(`Invalid ranges in advisories[${i}].timeline[${j}]`);
+          }
+          tRanges = te.ranges.map((r, idx) => validateRange(eco, r, idx));
+        } else if (te.ranges !== null) {
+          failValidation(`Withdraw timeline entry must have null ranges`);
+        }
+        timeline.push({ type: te.type, day: tDay, seq: tSeq, ranges: tRanges, severity: tSev });
+      }
+
+      const pkgKey = makePkgKey(eco, pkg);
+      const adv = {
+        advisory_id: advId,
+        ecosystem: eco,
+        package: pkg,
+        pkgKey,
+        ranges,
+        severity,
+        likelihood,
+        published_day: publishedDay,
+        exploited_day: exploitedDay,
+        exploited_seq: exploitedSeq,
+        amended_day: amendedDay,
+        withdrawn_day: withdrawnDay,
+        timeline,
+      };
+      this.advisories.set(advId, adv);
+      let list = this.advisoriesByPkg.get(pkgKey);
+      if (!list) {
+        list = [];
+        this.advisoriesByPkg.set(pkgKey, list);
+      }
+      list.push(adv);
+    }
+
+    // Acceptances
+    if (!Array.isArray(data.acceptances)) failValidation('acceptances must be array');
+    const accKeySet = new Set(['deployment_id', 'advisory_id', 'from', 'until', 'seq']);
+    for (let i = 0; i < data.acceptances.length; i++) {
+      const a = data.acceptances[i];
+      assertAllowedKeys(a, accKeySet, `acceptances[${i}]`);
+      const depId = validateId(a.deployment_id, 'deployment_id');
+      const advId = validateId(a.advisory_id, 'advisory_id');
+      if (!this.deployments.has(depId)) failValidation(`Acceptance references unknown deployment '${depId}'`);
+      const from = validateDay(a.from, 'from');
+      const until = validateDay(a.until, 'until');
+      const seq = Number(validateDay(a.seq, 'seq'));
+      if (until < from) failValidation(`Invalid acceptance range in acceptances[${i}]`);
+      const depAcc = this.acceptancesByDep.get(depId);
+      let list = depAcc.get(advId);
+      if (!list) {
+        list = [];
+        depAcc.set(advId, list);
+      }
+      list.push({ from, until, seq });
+    }
+
+    // Base open exposures (present if state originated from Stage 1/2/3 upgrade)
+    if (!Array.isArray(data.base_open_exposures)) failValidation('base_open_exposures must be array');
+    if (data.base_open_exposures.length > 0) {
+      this.baseOpenExposures = new Map();
+      const boeKeySet = new Set(['deployment_id', 'advisory_id', 'opened_day']);
+      for (let i = 0; i < data.base_open_exposures.length; i++) {
+        const b = data.base_open_exposures[i];
+        assertAllowedKeys(b, boeKeySet, `base_open_exposures[${i}]`);
+        const depId = validateId(b.deployment_id, 'deployment_id');
+        const advId = validateId(b.advisory_id, 'advisory_id');
+        const openedDay = validateDay(b.opened_day, 'opened_day');
+        let m = this.baseOpenExposures.get(depId);
+        if (!m) {
+          m = new Map();
+          this.baseOpenExposures.set(depId, m);
+        }
+        m.set(advId, openedDay);
+      }
+    }
+
+    // Base exposure history (present if state originated from Stage 3 upgrade)
+    if (!Array.isArray(data.base_exposure_history)) failValidation('base_exposure_history must be array');
+    if (data.base_exposure_history.length > 0) {
+      this.baseExposureHistory = new Map();
+      for (const depId of this.deployments.keys()) {
+        this.baseExposureHistory.set(depId, new Map());
+      }
+      const expHistKeySet = new Set(['deployment_id', 'advisory_id', 'ecosystem', 'package', 'opened_day', 'fix_by', 'closed_day']);
+      for (let i = 0; i < data.base_exposure_history.length; i++) {
+        const e = data.base_exposure_history[i];
+        assertAllowedKeys(e, expHistKeySet, `base_exposure_history[${i}]`);
+        const depId = validateId(e.deployment_id, 'deployment_id');
+        const advId = validateId(e.advisory_id, 'advisory_id');
+        const eco = validateEcosystem(e.ecosystem, 'ecosystem');
+        const pkg = validatePackageName(e.package, 'package');
+        const openedDay = validateDay(e.opened_day, 'opened_day');
+        const fixBy = validateDay(e.fix_by, 'fix_by');
+        const closedDay = e.closed_day === null ? null : validateDay(e.closed_day, 'closed_day');
+        const histMap = this.baseExposureHistory.get(depId);
+        if (!histMap) failValidation(`base_exposure_history references unknown deployment '${depId}'`);
+        let list = histMap.get(advId);
+        if (!list) {
+          list = [];
+          histMap.set(advId, list);
+        }
+        list.push({
+          deployment_id: depId,
+          advisory_id: advId,
+          ecosystem: eco,
+          package: pkg,
+          pkgKey: makePkgKey(eco, pkg),
+          opened_day: openedDay,
+          fix_by: fixBy,
+          closed_day: closedDay,
+        });
+      }
+    }
+
+    // Reconstruct live exposuresByDep exactly from loaded timelines
+    for (const dep of this.deployments.values()) {
+      this._reconcileDeploymentLiveExposures(dep);
+    }
+
+    // Plans
+    if (!Array.isArray(data.plans)) failValidation('plans must be array');
+    const planKeySet = new Set(['day', 'slots', 'upgrades']);
+    const upgKeySet = new Set(['deployment_id', 'ecosystem', 'package', 'version']);
+    for (let i = 0; i < data.plans.length; i++) {
+      const p = data.plans[i];
+      assertAllowedKeys(p, planKeySet, `plans[${i}]`);
+      const day = validateDay(p.day, 'day');
+      const slots = validateIntRange(p.slots, 0, 1000, 'slots');
+      if (!Array.isArray(p.upgrades)) failValidation('plan upgrades must be array');
+      const upgrades = [];
+      for (let j = 0; j < p.upgrades.length; j++) {
+        const u = p.upgrades[j];
+        assertAllowedKeys(u, upgKeySet, `plans[${i}].upgrades[${j}]`);
+        const eco = validateEcosystem(u.ecosystem, 'ecosystem');
+        const pkg = validatePackageName(u.package, 'package');
+        const { version } = validateVersion(eco, u.version, 'version');
+        upgrades.push({
+          deployment_id: validateId(u.deployment_id, 'deployment_id'),
+          ecosystem: eco,
+          package: pkg,
+          version,
+        });
+      }
+      this.plansByDay.set(day.toString(), { day, slots, upgrades });
+      this.planHistory.push({ day, slots });
+    }
+    this.planHistory.sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
+
+    this._loadIdempotency(data);
+  }
+
+  // Import upgrade path for Stage 3 exported state
+  // Advisories never amended/withdrawn, no acceptances; minScanDay = minKnownDay = highestDay
+  loadStage3DataObj(data) {
+    const DATA_KEYS = new Set([
+      'highest_day', 'min_as_of_day', 'feed_token', 'scanner_token', 'ops_token',
+      'teams', 'used_tokens', 'deployments', 'freezes', 'releases',
+      'advisories', 'exposure_history', 'plans', 'idempotency',
+    ]);
+    assertAllowedKeys(data, DATA_KEYS, 'stage-3 state data');
+    for (const k of DATA_KEYS) {
+      if (!hasKey(data, k)) failValidation(`Missing field '${k}' in stage-3 state data`);
+    }
+
+    this._loadCommonHeader(data);
+    this.minAsOfDay = validateDay(data.min_as_of_day, 'min_as_of_day');
     if (this.minAsOfDay > this.highestDay) {
       failValidation('min_as_of_day cannot exceed highest_day');
     }
+    this.minKnownDay = this.highestDay;
+    this.minScanDay = this.highestDay;
+    this.baseImportDay = this.highestDay;
+    this.baseOpenExposures = new Map();
+    this.baseExposureHistory = new Map();
 
     // Releases (with requires)
     if (!Array.isArray(data.releases)) failValidation('releases must be array');
@@ -1588,7 +2569,7 @@ class State {
       this.releasesDirty.add(pkgKey);
     }
 
-    // Deployments (with config_history and scan_history)
+    // Deployments
     if (!Array.isArray(data.deployments)) failValidation('deployments must be array');
     const depKeySet = new Set([
       'deployment_id', 'team_id', 'criticality', 'windows',
@@ -1612,7 +2593,7 @@ class State {
       if (!Array.isArray(d.config_history) || d.config_history.length === 0) {
         failValidation(`deployments[${i}].config_history must be non-empty array`);
       }
-      const configHistory = [];
+      const configEvents = [];
       let prevCfgDay = -1n;
       for (let j = 0; j < d.config_history.length; j++) {
         const ch = d.config_history[j];
@@ -1622,13 +2603,11 @@ class State {
         prevCfgDay = day;
         const cCrit = validateIntRange(ch.criticality, 1, 5, 'criticality');
         const cWin = validateWindows(ch.windows, 'windows');
-        configHistory.push({ day, criticality: cCrit, windows: cWin });
+        configEvents.push({ day, seq: 0, criticality: cCrit, windows: cWin });
       }
 
-      if (!Array.isArray(d.scan_history)) {
-        failValidation(`deployments[${i}].scan_history must be array`);
-      }
-      const scanHistory = [];
+      if (!Array.isArray(d.scan_history)) failValidation(`deployments[${i}].scan_history must be array`);
+      const scanEvents = [];
       let prevScanDay = -1n;
       for (let j = 0; j < d.scan_history.length; j++) {
         const sh = d.scan_history[j];
@@ -1637,7 +2616,7 @@ class State {
         if (day <= prevScanDay) failValidation(`Non-increasing day in deployments[${i}].scan_history`);
         prevScanDay = day;
         const sPkgMap = this._parsePackageListStrict(sh.packages, `deployments[${i}].scan_history[${j}].packages`);
-        scanHistory.push({ day, packages: sPkgMap });
+        scanEvents.push({ day, seq: 0, packages: sPkgMap });
       }
 
       this.deployments.set(depId, {
@@ -1649,12 +2628,14 @@ class State {
         packages: pkgMap,
         freezes: [],
         last_scan_day: lastScanDay,
-        configHistory,
-        scanHistory,
+        configEvents,
+        scanEvents,
         viaCache: null,
       });
       this.exposuresByDep.set(depId, new Map());
-      this.exposureHistoryByDep.set(depId, new Map());
+      this.acceptancesByDep.set(depId, new Map());
+      this.baseOpenExposures.set(depId, new Map());
+      this.baseExposureHistory.set(depId, new Map());
     }
 
     // Freezes
@@ -1673,7 +2654,7 @@ class State {
       dep.freezes.push({ deployment_id: depId, from, until, day });
     }
 
-    // Advisories
+    // Advisories (never amended or withdrawn)
     if (!Array.isArray(data.advisories)) failValidation('advisories must be array');
     const advKeySet = new Set(['advisory_id', 'ecosystem', 'package', 'ranges', 'severity', 'likelihood', 'published_day', 'exploited_day']);
     for (let i = 0; i < data.advisories.length; i++) {
@@ -1702,6 +2683,16 @@ class State {
         likelihood,
         published_day: publishedDay,
         exploited_day: exploitedDay,
+        exploited_seq: exploitedDay !== null ? 0 : null,
+        amended_day: null,
+        withdrawn_day: null,
+        timeline: [{
+          type: 'publish',
+          day: publishedDay,
+          seq: 0,
+          ranges,
+          severity,
+        }],
       };
       this.advisories.set(advId, adv);
       let list = this.advisoriesByPkg.get(pkgKey);
@@ -1712,7 +2703,7 @@ class State {
       list.push(adv);
     }
 
-    // Exposure history (also reconstructs live exposuresByDep)
+    // Exposure history
     if (!Array.isArray(data.exposure_history)) failValidation('exposure_history must be array');
     const expHistKeySet = new Set(['deployment_id', 'advisory_id', 'ecosystem', 'package', 'opened_day', 'fix_by', 'closed_day']);
     for (let i = 0; i < data.exposure_history.length; i++) {
@@ -1731,7 +2722,7 @@ class State {
       if (!this.deployments.has(depId)) failValidation(`Exposure references unknown deployment '${depId}'`);
       if (!this.advisories.has(advId)) failValidation(`Exposure references unknown advisory '${advId}'`);
       const pkgKey = makePkgKey(eco, pkg);
-      const histMap = this.exposureHistoryByDep.get(depId);
+      const histMap = this.baseExposureHistory.get(depId);
       let list = histMap.get(advId);
       if (!list) {
         list = [];
@@ -1755,6 +2746,7 @@ class State {
       };
       list.push(iv);
       if (closedDay === null) {
+        this.baseOpenExposures.get(depId).set(advId, openedDay);
         this.exposuresByDep.get(depId).set(advId, {
           deployment_id: depId,
           advisory_id: advId,
@@ -1762,7 +2754,6 @@ class State {
           package: pkg,
           pkgKey,
           opened_day: openedDay,
-          fix_by: fixBy,
         });
       }
     }
@@ -1800,7 +2791,6 @@ class State {
   }
 
   // Import upgrade path for Stage 2 exported state
-  // Releases require nothing; minAsOfDay = data.highest_day; pre-export idempotency responses kept verbatim
   loadStage2DataObj(data) {
     const DATA_KEYS = new Set([
       'highest_day', 'feed_token', 'scanner_token', 'ops_token',
@@ -1814,6 +2804,10 @@ class State {
 
     this._loadCommonHeader(data);
     this.minAsOfDay = this.highestDay;
+    this.minKnownDay = this.highestDay;
+    this.minScanDay = this.highestDay;
+    this.baseImportDay = this.highestDay;
+    this.baseOpenExposures = new Map();
 
     // Releases (no requires)
     if (!Array.isArray(data.releases)) failValidation('releases must be array');
@@ -1869,16 +2863,18 @@ class State {
         packages: pkgMap,
         freezes: [],
         last_scan_day: lastScanDay,
-        configHistory: [{
+        configEvents: [{
           day: this.highestDay,
+          seq: 0,
           criticality,
           windows: windows.slice(),
         }],
-        scanHistory: lastScanDay !== null ? [{ day: lastScanDay, packages: pkgMap }] : [],
+        scanEvents: lastScanDay !== null ? [{ day: lastScanDay, seq: 0, packages: pkgMap }] : [],
         viaCache: null,
       });
       this.exposuresByDep.set(depId, new Map());
-      this.exposureHistoryByDep.set(depId, new Map());
+      this.acceptancesByDep.set(depId, new Map());
+      this.baseOpenExposures.set(depId, new Map());
     }
 
     // Freezes
@@ -1926,6 +2922,16 @@ class State {
         likelihood,
         published_day: publishedDay,
         exploited_day: exploitedDay,
+        exploited_seq: exploitedDay !== null ? 0 : null,
+        amended_day: null,
+        withdrawn_day: null,
+        timeline: [{
+          type: 'publish',
+          day: publishedDay,
+          seq: 0,
+          ranges,
+          severity,
+        }],
       };
       this.advisories.set(advId, adv);
       let list = this.advisoriesByPkg.get(pkgKey);
@@ -1947,10 +2953,11 @@ class State {
       const eco = validateEcosystem(e.ecosystem, 'ecosystem');
       const pkg = validatePackageName(e.package, 'package');
       const openedDay = validateDay(e.opened_day, 'opened_day');
-      const fixBy = validateDay(e.fix_by, 'fix_by');
+      validateDay(e.fix_by, 'fix_by');
       if (!this.deployments.has(depId)) failValidation(`Exposure references unknown deployment '${depId}'`);
       if (!this.advisories.has(advId)) failValidation(`Exposure references unknown advisory '${advId}'`);
       const pkgKey = makePkgKey(eco, pkg);
+      this.baseOpenExposures.get(depId).set(advId, openedDay);
       this.exposuresByDep.get(depId).set(advId, {
         deployment_id: depId,
         advisory_id: advId,
@@ -1958,18 +2965,7 @@ class State {
         package: pkg,
         pkgKey,
         opened_day: openedDay,
-        fix_by: fixBy,
       });
-      this.exposureHistoryByDep.get(depId).set(advId, [{
-        deployment_id: depId,
-        advisory_id: advId,
-        ecosystem: eco,
-        package: pkg,
-        pkgKey,
-        opened_day: openedDay,
-        fix_by: fixBy,
-        closed_day: null,
-      }]);
     }
 
     // Plans
@@ -2004,7 +3000,7 @@ class State {
     this._loadIdempotency(data);
   }
 
-  // Import upgrade path for Stage 1 exported state (every package becomes ecosystem 'plain', no requires)
+  // Import upgrade path for Stage 1 exported state (every package becomes ecosystem 'plain')
   loadStage1DataObj(data) {
     const DATA_KEYS = new Set([
       'highest_day', 'feed_token', 'scanner_token', 'ops_token',
@@ -2018,6 +3014,10 @@ class State {
 
     this._loadCommonHeader(data);
     this.minAsOfDay = this.highestDay;
+    this.minKnownDay = this.highestDay;
+    this.minScanDay = this.highestDay;
+    this.baseImportDay = this.highestDay;
+    this.baseOpenExposures = new Map();
 
     // Releases (all plain, not yanked, no requires)
     if (!Array.isArray(data.releases)) failValidation('releases must be array');
@@ -2082,16 +3082,18 @@ class State {
         packages: pkgMap,
         freezes: [],
         last_scan_day: lastScanDay,
-        configHistory: [{
+        configEvents: [{
           day: this.highestDay,
+          seq: 0,
           criticality,
           windows: windows.slice(),
         }],
-        scanHistory: lastScanDay !== null ? [{ day: lastScanDay, packages: pkgMap }] : [],
+        scanEvents: lastScanDay !== null ? [{ day: lastScanDay, seq: 0, packages: pkgMap }] : [],
         viaCache: null,
       });
       this.exposuresByDep.set(depId, new Map());
-      this.exposureHistoryByDep.set(depId, new Map());
+      this.acceptancesByDep.set(depId, new Map());
+      this.baseOpenExposures.set(depId, new Map());
     }
 
     // Advisories (all plain)
@@ -2122,6 +3124,16 @@ class State {
         likelihood,
         published_day: publishedDay,
         exploited_day: exploitedDay,
+        exploited_seq: exploitedDay !== null ? 0 : null,
+        amended_day: null,
+        withdrawn_day: null,
+        timeline: [{
+          type: 'publish',
+          day: publishedDay,
+          seq: 0,
+          ranges,
+          severity,
+        }],
       };
       this.advisories.set(advId, adv);
       let list = this.advisoriesByPkg.get(pkgKey);
@@ -2142,10 +3154,11 @@ class State {
       const advId = validateId(e.advisory_id, 'advisory_id');
       const pkg = validatePackageName(e.package, 'package');
       const openedDay = validateDay(e.opened_day, 'opened_day');
-      const fixBy = validateDay(e.fix_by, 'fix_by');
+      validateDay(e.fix_by, 'fix_by');
       if (!this.deployments.has(depId)) failValidation(`Exposure references unknown deployment '${depId}'`);
       if (!this.advisories.has(advId)) failValidation(`Exposure references unknown advisory '${advId}'`);
       const pkgKey = makePkgKey('plain', pkg);
+      this.baseOpenExposures.get(depId).set(advId, openedDay);
       this.exposuresByDep.get(depId).set(advId, {
         deployment_id: depId,
         advisory_id: advId,
@@ -2153,18 +3166,7 @@ class State {
         package: pkg,
         pkgKey,
         opened_day: openedDay,
-        fix_by: fixBy,
       });
-      this.exposureHistoryByDep.get(depId).set(advId, [{
-        deployment_id: depId,
-        advisory_id: advId,
-        ecosystem: 'plain',
-        package: pkg,
-        pkgKey,
-        opened_day: openedDay,
-        fix_by: fixBy,
-        closed_day: null,
-      }]);
     }
 
     // Plans (all plain)
@@ -2201,7 +3203,8 @@ class State {
   static fromExportDocument(doc) {
     const TOP_KEYS = new Set(['format', 'checksum', 'data']);
     assertAllowedKeys(doc, TOP_KEYS, 'export document');
-    if (doc.format !== EXPORT_FORMAT_V3 && doc.format !== EXPORT_FORMAT_V2 && doc.format !== EXPORT_FORMAT_V1) {
+    if (doc.format !== EXPORT_FORMAT_V4 && doc.format !== EXPORT_FORMAT_V3 &&
+        doc.format !== EXPORT_FORMAT_V2 && doc.format !== EXPORT_FORMAT_V1) {
       failValidation('Unrecognized export document format');
     }
     if (typeof doc.checksum !== 'string' || !/^[0-9a-f]{64}$/.test(doc.checksum)) {
@@ -2215,8 +3218,10 @@ class State {
       failValidation('Export document integrity check failed');
     }
     const nextState = new State();
-    if (doc.format === EXPORT_FORMAT_V3) {
+    if (doc.format === EXPORT_FORMAT_V4) {
       nextState.loadDataObj(doc.data);
+    } else if (doc.format === EXPORT_FORMAT_V3) {
+      nextState.loadStage3DataObj(doc.data);
     } else if (doc.format === EXPORT_FORMAT_V2) {
       nextState.loadStage2DataObj(doc.data);
     } else {
@@ -2234,4 +3239,5 @@ module.exports = {
   EXPORT_FORMAT_V1,
   EXPORT_FORMAT_V2,
   EXPORT_FORMAT_V3,
+  EXPORT_FORMAT_V4,
 };

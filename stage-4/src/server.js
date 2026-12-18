@@ -11,12 +11,16 @@ const {
   validateYankBody,
   validateFreezeBody,
   validateAdvisoryBody,
+  validateAmendmentBody,
+  validateWithdrawalBody,
   validateExploitedBody,
+  validateAcceptanceBody,
   validateScanBody,
   validateChangeBody,
   validatePlanBody,
   validateIdempotencyKeyHeader,
   validateAsOfParam,
+  validateAsOfKnownParams,
   validateExposuresQuery,
 } = require('./validate');
 const { State, errorJson } = require('./state');
@@ -329,6 +333,53 @@ function createApp(dataDir) {
           break;
         }
 
+        case 'POST_ADVISORY_AMENDMENTS': {
+          const advId = route.params.advisory_id;
+          const adv = advId !== null ? state.advisories.get(advId) : undefined;
+          if (!adv) {
+            throw new HttpError(404, 'not_found', 'Advisory not found');
+          }
+          const idemKey = validateIdempotencyKeyHeader(req);
+          const parsed = parseJsonBody(rawBody);
+          const validated = validateAmendmentBody(adv.ecosystem, parsed);
+          const canon = canonicalJson(parsed);
+          const idemPath = `/advisories/${advId}/amendments`;
+          const out = state.handlePostAdvisoryAmendment(caller, advId, idemKey, idemPath, canon, validated);
+          status = out.status;
+          bodyJson = out.bodyJson;
+          walRecord = out.walRecord;
+          break;
+        }
+
+        case 'POST_ADVISORY_WITHDRAWAL': {
+          const advId = route.params.advisory_id;
+          if (advId === null || !state.advisories.has(advId)) {
+            throw new HttpError(404, 'not_found', 'Advisory not found');
+          }
+          const idemKey = validateIdempotencyKeyHeader(req);
+          const parsed = parseJsonBody(rawBody);
+          const validated = validateWithdrawalBody(parsed);
+          const canon = canonicalJson(parsed);
+          const idemPath = `/advisories/${advId}/withdrawal`;
+          const out = state.handlePostAdvisoryWithdrawal(caller, advId, idemKey, idemPath, canon, validated);
+          status = out.status;
+          bodyJson = out.bodyJson;
+          walRecord = out.walRecord;
+          break;
+        }
+
+        case 'POST_ACCEPTANCES': {
+          const idemKey = validateIdempotencyKeyHeader(req);
+          const parsed = parseJsonBody(rawBody);
+          const validated = validateAcceptanceBody(parsed);
+          const canon = canonicalJson(parsed);
+          const out = state.handlePostAcceptance(caller, idemKey, pathname, canon, validated);
+          status = out.status;
+          bodyJson = out.bodyJson;
+          walRecord = out.walRecord;
+          break;
+        }
+
         case 'GET_ADVISORY': {
           const advId = route.params.advisory_id;
           const adv = advId !== null ? state.advisories.get(advId) : undefined;
@@ -387,7 +438,7 @@ function createApp(dataDir) {
         }
 
         case 'GET_EXPOSURES': {
-          const query = validateExposuresQuery(urlObj.searchParams, state.minAsOfDay, state.highestDay);
+          const query = validateExposuresQuery(urlObj.searchParams, state.minAsOfDay, state.minKnownDay, state.highestDay);
           readLsn = storage.currentLsn();
           bodyJson = state.handleGetExposures(caller, query);
           break;
@@ -406,9 +457,9 @@ function createApp(dataDir) {
         }
 
         case 'GET_SUMMARY': {
-          const asOf = validateAsOfParam(urlObj.searchParams, state.minAsOfDay, state.highestDay);
+          const { as_of, known } = validateAsOfKnownParams(urlObj.searchParams, state.minAsOfDay, state.minKnownDay, state.highestDay);
           readLsn = storage.currentLsn();
-          bodyJson = state.handleGetSummary(asOf);
+          bodyJson = state.handleGetSummary(as_of, known);
           break;
         }
 
@@ -476,6 +527,10 @@ function matchRoute(method, pathname) {
     if (method === 'POST') return { name: 'POST_FREEZES', roles: ['team', 'ops'], params: {} };
     return { methodNotAllowed: true };
   }
+  if (pathname === '/acceptances') {
+    if (method === 'POST') return { name: 'POST_ACCEPTANCES', roles: ['team', 'ops'], params: {} };
+    return { methodNotAllowed: true };
+  }
   if (pathname === '/advisories') {
     if (method === 'POST') return { name: 'POST_ADVISORIES', roles: ['feed'], params: {} };
     return { methodNotAllowed: true };
@@ -507,6 +562,18 @@ function matchRoute(method, pathname) {
     }
     return { methodNotAllowed: true };
   }
+  if (parts.length === 4 && parts[0] === '' && parts[1] === 'advisories' && parts[2].length > 0 && parts[3] === 'amendments') {
+    if (method === 'POST') {
+      return { name: 'POST_ADVISORY_AMENDMENTS', roles: ['feed'], params: { advisory_id: decodeSegment(parts[2]) } };
+    }
+    return { methodNotAllowed: true };
+  }
+  if (parts.length === 4 && parts[0] === '' && parts[1] === 'advisories' && parts[2].length > 0 && parts[3] === 'withdrawal') {
+    if (method === 'POST') {
+      return { name: 'POST_ADVISORY_WITHDRAWAL', roles: ['feed'], params: { advisory_id: decodeSegment(parts[2]) } };
+    }
+    return { methodNotAllowed: true };
+  }
   if (parts.length === 3 && parts[0] === '' && parts[1] === 'deployments' && parts[2].length > 0) {
     if (method === 'GET') {
       return { name: 'GET_DEPLOYMENT', roles: ['ops', 'team'], params: { deployment_id: decodeSegment(parts[2]) } };
@@ -534,7 +601,7 @@ if (require.main === module) {
   const dataDir = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
   const app = createApp(dataDir);
   app.server.listen(port, '0.0.0.0', () => {
-    process.stdout.write(`Exposure Stage 3 listening on 0.0.0.0:${port} (data: ${dataDir})\n`);
+    process.stdout.write(`Exposure Stage 4 listening on 0.0.0.0:${port} (data: ${dataDir})\n`);
   });
 
   function shutdown() {

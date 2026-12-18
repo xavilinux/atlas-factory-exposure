@@ -350,12 +350,74 @@ function validateAdvisoryBody(body) {
   };
 }
 
-const EXPLOITED_KEYS = new Set(['day']);
+const EXPLOITED_KEYS = new Set(['day', 'since']);
 
 function validateExploitedBody(body) {
   assertAllowedKeys(body, EXPLOITED_KEYS, 'exploited body');
   if (!hasKey(body, 'day')) failValidation(`Missing required field 'day'`);
+  const day = validateDay(body.day, 'day');
+  const res = { day };
+  if (hasKey(body, 'since')) {
+    const since = validateDay(body.since, 'since');
+    if (since > day) {
+      failValidation(`'since' cannot be greater than 'day'`);
+    }
+    res.since = since;
+  }
+  return res;
+}
+
+const AMENDMENT_KEYS = new Set(['day', 'ranges', 'severity']);
+
+function validateAmendmentBody(ecosystem, body) {
+  assertAllowedKeys(body, AMENDMENT_KEYS, 'amendment body');
+  if (!hasKey(body, 'day')) failValidation(`Missing required field 'day'`);
+  const hasRanges = hasKey(body, 'ranges');
+  const hasSeverity = hasKey(body, 'severity');
+  if (!hasRanges && !hasSeverity) {
+    failValidation(`Amendment must specify at least one of 'ranges' or 'severity'`);
+  }
+  const res = { day: validateDay(body.day, 'day') };
+  if (hasRanges) {
+    if (!Array.isArray(body.ranges) || body.ranges.length < 1 || body.ranges.length > 10) {
+      failValidation(`'ranges' must be a list of 1 to 10 ranges`);
+    }
+    const ranges = [];
+    for (let i = 0; i < body.ranges.length; i++) {
+      const r = validateRange(ecosystem, body.ranges[i], i);
+      ranges.push({ introduced: r.introduced, fixed: r.fixed });
+    }
+    res.ranges = ranges;
+  }
+  if (hasSeverity) {
+    res.severity = validateIntRange(body.severity, 0, 100, 'severity');
+  }
+  return res;
+}
+
+const WITHDRAWAL_KEYS = new Set(['day']);
+
+function validateWithdrawalBody(body) {
+  assertAllowedKeys(body, WITHDRAWAL_KEYS, 'withdrawal body');
+  if (!hasKey(body, 'day')) failValidation(`Missing required field 'day'`);
   return { day: validateDay(body.day, 'day') };
+}
+
+const ACCEPTANCE_KEYS = new Set(['deployment_id', 'advisory_id', 'until', 'day']);
+
+function validateAcceptanceBody(body) {
+  assertAllowedKeys(body, ACCEPTANCE_KEYS, 'acceptance body');
+  for (const k of ACCEPTANCE_KEYS) {
+    if (!hasKey(body, k)) failValidation(`Missing required field '${k}'`);
+  }
+  const deploymentId = validateId(body.deployment_id, 'deployment_id');
+  const advisoryId = validateId(body.advisory_id, 'advisory_id');
+  const day = validateDay(body.day, 'day');
+  const until = validateDay(body.until, 'until');
+  if (until < day) {
+    failValidation(`'until' must be at least 'day'`);
+  }
+  return { deployment_id: deploymentId, advisory_id: advisoryId, until, day };
 }
 
 const SCAN_KEYS = new Set(['day', 'packages']);
@@ -457,7 +519,32 @@ function validateAsOfParam(searchParams, minAsOfDay, highestDay) {
   return asOf;
 }
 
-function validateExposuresQuery(searchParams, minAsOfDay, highestDay) {
+function validateKnownParam(searchParams, asOf, minKnownDay, highestDay) {
+  const knownVals = searchParams.getAll('known');
+  if (knownVals.length === 0) return null;
+  if (knownVals.length > 1) failValidation(`Duplicate 'known' query parameter`);
+  if (asOf === null) {
+    failValidation(`'known' requires 'as_of'`);
+  }
+  const rawKnown = knownVals[0];
+  if (!/^(?:0|[1-9][0-9]*)$/.test(rawKnown)) {
+    failValidation(`'known' must be a non-negative integer`);
+  }
+  const known = BigInt(rawKnown);
+  const minAllowed = asOf > minKnownDay ? asOf : minKnownDay;
+  if (known < minAllowed || known > highestDay) {
+    failValidation(`'known' must be between ${minAllowed} and ${highestDay}`);
+  }
+  return known;
+}
+
+function validateAsOfKnownParams(searchParams, minAsOfDay, minKnownDay, highestDay) {
+  const asOf = validateAsOfParam(searchParams, minAsOfDay, highestDay);
+  const known = validateKnownParam(searchParams, asOf, minKnownDay, highestDay);
+  return { as_of: asOf, known };
+}
+
+function validateExposuresQuery(searchParams, minAsOfDay, minKnownDay, highestDay) {
   const limitVals = searchParams.getAll('limit');
   const afterVals = searchParams.getAll('after');
   const depVals = searchParams.getAll('deployment_id');
@@ -499,13 +586,16 @@ function validateExposuresQuery(searchParams, minAsOfDay, highestDay) {
   // Check as_of after limit and after
   const asOf = validateAsOfParam(searchParams, minAsOfDay, highestDay);
 
+  // Check known after as_of
+  const known = validateKnownParam(searchParams, asOf, minKnownDay, highestDay);
+
   if (depVals.length > 1) failValidation(`Duplicate 'deployment_id' query parameter`);
   let deploymentId = null;
   if (depVals.length === 1) {
     deploymentId = depVals[0];
   }
 
-  return { limit, after, deployment_id: deploymentId, ecosystem, as_of: asOf };
+  return { limit, after, deployment_id: deploymentId, ecosystem, as_of: asOf, known };
 }
 
 module.exports = {
@@ -535,11 +625,16 @@ module.exports = {
   validateYankBody,
   validateFreezeBody,
   validateAdvisoryBody,
+  validateAmendmentBody,
+  validateWithdrawalBody,
   validateExploitedBody,
+  validateAcceptanceBody,
   validateScanBody,
   validateChangeBody,
   validatePlanBody,
   validateIdempotencyKeyHeader,
   validateAsOfParam,
+  validateKnownParam,
+  validateAsOfKnownParams,
   validateExposuresQuery,
 };

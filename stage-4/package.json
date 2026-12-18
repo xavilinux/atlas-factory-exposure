@@ -1,8 +1,8 @@
 {
-  "name": "exposure-stage-3",
-  "version": "3.0.0",
+  "name": "exposure-stage-4",
+  "version": "4.0.0",
   "private": true,
-  "description": "Exposure Stage 3 HTTP service",
+  "description": "Exposure Stage 4 HTTP service",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js"

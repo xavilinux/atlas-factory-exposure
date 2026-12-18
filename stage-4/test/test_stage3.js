@@ -655,7 +655,7 @@ async function run() {
     assert.strictEqual(res.json.exposures.length, 1);
     assert.deepStrictEqual(res.json.exposures[0], {
       deployment_id: 'd1', advisory_id: 'A1', ecosystem: 'wren', package: 'libz',
-      version: '1.0.0', via: ['app'], opened_day: 2n, fix_by: 9n, exploited: false, overdue: false,
+      version: '1.0.0', via: ['app'], opened_day: 2n, fix_by: 9n, exploited: false, overdue: false, accepted_until: null,
     });
     res = await req(port, 'GET', '/summary?as_of=2', { token: 'tok-ops' });
     assert.deepStrictEqual(res.json, { day: 2n, open_exposures: 1n, overdue: 0n, exploited_open: 0n, risk: 270n });
@@ -667,7 +667,7 @@ async function run() {
     res = await req(port, 'GET', '/exposures?as_of=3', { token: 'tok-ops' });
     assert.deepStrictEqual(res.json.exposures[0], {
       deployment_id: 'd1', advisory_id: 'A1', ecosystem: 'wren', package: 'libz',
-      version: '1.1.0', via: ['libz'], opened_day: 2n, fix_by: 9n, exploited: false, overdue: false,
+      version: '1.1.0', via: ['libz'], opened_day: 2n, fix_by: 9n, exploited: false, overdue: false, accepted_until: null,
     });
     res = await req(port, 'GET', '/summary?as_of=3', { token: 'tok-ops' });
     assert.deepStrictEqual(res.json, { day: 3n, open_exposures: 1n, overdue: 0n, exploited_open: 0n, risk: 450n });
@@ -712,7 +712,7 @@ async function run() {
     res = await req(port, 'GET', '/exposures?as_of=12', { token: 'tok-ops' });
     assert.deepStrictEqual(res.json.exposures[0], {
       deployment_id: 'd1', advisory_id: 'A1', ecosystem: 'wren', package: 'libz',
-      version: '1.0.0', via: ['libz'], opened_day: 12n, fix_by: 19n, exploited: true, overdue: false,
+      version: '1.0.0', via: ['libz'], opened_day: 12n, fix_by: 19n, exploited: true, overdue: false, accepted_until: null,
     });
     res = await req(port, 'GET', '/summary?as_of=12', { token: 'tok-ops' });
     assert.deepStrictEqual(res.json, { day: 12n, open_exposures: 1n, overdue: 0n, exploited_open: 1n, risk: 4500n });
@@ -788,10 +788,10 @@ async function run() {
     // 5a. Stage-3 export -> import roundtrip preserves FULL as_of history!
     const expS3 = await req(port, 'GET', '/_test/export');
     assert.strictEqual(expS3.status, 200);
-    assert.strictEqual(expS3.json.format, 'exposure-stage3-state-v1');
+    assert.strictEqual(expS3.json.format, 'exposure-stage4-state-v1');
 
     // Tampered checksum rejected with 422, leaving state intact
-    const tampered = expS3.text.replace('"risk":', '"risk":').replace('exposure-stage3-state-v1', 'exposure-stage3-state-v9');
+    const tampered = expS3.text.replace('"risk":', '"risk":').replace('exposure-stage4-state-v1', 'exposure-stage4-state-v9');
     res = await req(port, 'POST', '/_test/import', { rawBody: tampered });
     assertErr(res, 422, 'validation_failed');
 
