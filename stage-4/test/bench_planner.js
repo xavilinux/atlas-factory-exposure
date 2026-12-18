@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const { State, makePkgKey } = require('../src/state');
+const { State, makePkgKey, slaOffset } = require('../src/state');
 const { planOptimized, planBaseline, isDeploymentEcoValid } = require('../src/planner');
 const { parseVersion, compareVersions, versionInRange, versionInRanges } = require('../src/versions');
 
@@ -100,10 +100,12 @@ function verifyPlanInvariants(state, day, slots, upgrades) {
       if ((dep.windowMask & (1 << dayDow)) === 0) continue;
       if (state.isDeploymentFrozenOn(dep, day)) continue;
       for (const exp of expMap.values()) {
+        if (state.getAcceptedUntil(depId, exp.advisory_id, day, Infinity) !== null) continue;
         const dpKey = depId + '\0' + exp.pkgKey;
         if (seen.has(dpKey)) continue;
         const cur = dep.packages.get(exp.pkgKey);
         const adv = state.advisories.get(exp.advisory_id);
+        if (!adv || adv.withdrawn_day !== null) continue;
         const rels = state.getSortedReleases(exp.pkgKey) || [];
         const deKey = depId + '\0' + exp.ecosystem;
         const baseMap = byDepEco.get(deKey) || new Map();
@@ -128,10 +130,13 @@ function computeDayLoss(state, day) {
     const dep = state.deployments.get(depId);
     const crit = BigInt(dep.criticality);
     for (const exp of expMap.values()) {
+      if (state.getAcceptedUntil(depId, exp.advisory_id, day, Infinity) !== null) continue;
       const adv = state.advisories.get(exp.advisory_id);
+      if (!adv || adv.withdrawn_day !== null) continue;
+      const fixBy = exp.opened_day + slaOffset(adv.severity);
       let w = crit * BigInt(adv.severity);
       if (adv.exploited_day !== null && adv.exploited_day <= day) w *= 10n;
-      if (day > exp.fix_by) w *= 5n;
+      if (day > fixBy) w *= 5n;
       loss += w;
     }
   }
@@ -183,6 +188,8 @@ function generateScenario(cfg) {
     yanks: [],
     freezes: [],
     advisories: [],
+    amendments: [],
+    withdrawals: [],
     exploits: [],
     slots: 0,
   }));
@@ -372,14 +379,59 @@ function generateScenario(cfg) {
     }
   }
 
+  // Stage 4 amendments & withdrawals
+  if (cfg.numAmendments) {
+    for (let i = 0; i < cfg.numAmendments && advSchedule.length > 0; i++) {
+      const a = pick(rng, advSchedule);
+      const amDay = Math.min(cfg.days - 1, a.pubDay + 2 + Math.floor(rng() * Math.max(1, cfg.days - a.pubDay - 4)));
+      const newSev = pick(rng, [45, 75, 92, 98]);
+      eventsByDay[amDay].amendments.push({ advId: a.advId, severity: newSev });
+    }
+  }
+  if (cfg.numWithdrawals) {
+    const withdrawn = new Set();
+    for (let i = 0; i < cfg.numWithdrawals && advSchedule.length > 0; i++) {
+      const a = pick(rng, advSchedule);
+      if (withdrawn.has(a.advId)) continue;
+      withdrawn.add(a.advId);
+      const wdDay = Math.min(cfg.days - 1, a.pubDay + 3 + Math.floor(rng() * Math.max(1, cfg.days - a.pubDay - 5)));
+      eventsByDay[wdDay].withdrawals.push(a.advId);
+    }
+  }
+
   for (let d = 0; d < cfg.days; d++) {
     eventsByDay[d].slots = cfg.slotsFn ? cfg.slotsFn(d, rng) : cfg.slots;
   }
 
-  return { teams, deployments, initialScans, eventsByDay, days: cfg.days };
+  // Per-deployment failure probabilities (deterministic per scenario!)
+  const depFailProb = new Map();
+  for (let i = 0; i < deployments.length; i++) {
+    let p = cfg.uniformFailProb || 0;
+    if (cfg.flakyFrac && rng() < cfg.flakyFrac) {
+      p = cfg.flakyFailProb || 0.8;
+    } else if (cfg.flakyFrac) {
+      p = cfg.reliableFailProb || 0.05;
+    }
+    depFailProb.set(deployments[i].deployment_id, p);
+  }
+
+  return {
+    teams,
+    deployments,
+    initialScans,
+    eventsByDay,
+    days: cfg.days,
+    depFailProb,
+    acceptProb: cfg.acceptProb || 0,
+    shortAcceptFrac: cfg.shortAcceptFrac || 0.5,
+    lateScanProb: cfg.lateScanProb || 0,
+    maxLateDelay: cfg.maxLateDelay || 0,
+    seed: cfg.seed,
+  };
 }
 
 function simulate(scenario, plannerFn) {
+  const rng = makeRng((scenario.seed || 1) ^ 0x9e3779b9);
   const state = new State();
   state.applyReset({
     teams: scenario.teams,
@@ -388,6 +440,11 @@ function simulate(scenario, plannerFn) {
     scanner_token: 's',
     ops_token: 'o',
   });
+
+  // Track TRUE fleet packages separately from what scanner has reported (for late scans!)
+  const truePackages = new Map(); // depId -> Map<pkgKey, { ecosystem, package, version }>
+  for (const d of scenario.deployments) truePackages.set(d.deployment_id, new Map());
+  const pendingDelayedScans = new Map(); // deliverDay -> Array<{ depId, scanDay, packages }>
 
   let totalLoss = 0n;
   const latencies = [];
@@ -415,7 +472,20 @@ function simulate(scenario, plannerFn) {
     if (d === 0) {
       for (const [depId, pkgs] of scenario.initialScans.entries()) {
         state._mutateScan(depId, 0n, pkgs);
+        const tm = truePackages.get(depId);
+        for (const p of pkgs) tm.set(makePkgKey(p.ecosystem, p.package), p);
       }
+    }
+
+    // Deliver any delayed scans scheduled to arrive today
+    const arriving = pendingDelayedScans.get(d);
+    if (arriving) {
+      for (const sc of arriving) {
+        if (sc.scanDay + 14n >= state.highestDay) {
+          state._mutateScan(sc.depId, sc.scanDay, sc.packages);
+        }
+      }
+      pendingDelayedScans.delete(d);
     }
 
     for (const y of ev.yanks) {
@@ -436,10 +506,44 @@ function simulate(scenario, plannerFn) {
       state._mutateAdvisory({ ...a, day: dayBig });
     }
 
+    for (const am of (ev.amendments || [])) {
+      const adv = state.advisories.get(am.advId);
+      if (adv && adv.withdrawn_day === null) {
+        state._mutateAdvisoryAmendment(am.advId, { day: dayBig, severity: am.severity });
+      }
+    }
+
+    for (const advId of (ev.withdrawals || [])) {
+      const adv = state.advisories.get(advId);
+      if (adv && adv.withdrawn_day === null) {
+        state._mutateAdvisoryWithdrawal(advId, dayBig);
+      }
+    }
+
     for (const advId of ev.exploits) {
       const adv = state.advisories.get(advId);
-      if (adv && adv.exploited_day === null) {
+      if (adv && adv.withdrawn_day === null && adv.exploited_day === null) {
         state._mutateAdvisoryExploited(advId, dayBig);
+      }
+    }
+
+    // Optional Stage 4 acceptances generated on open unaccepted exposures
+    if (scenario.acceptProb > 0) {
+      for (const [depId, expMap] of state.exposuresByDep.entries()) {
+        for (const exp of expMap.values()) {
+          if (state.getAcceptedUntil(depId, exp.advisory_id, dayBig, Infinity) !== null) continue;
+          if (rng() < scenario.acceptProb) {
+            const isShort = rng() < scenario.shortAcceptFrac;
+            const dur = isShort ? Math.floor(rng() * 3) : (25 + Math.floor(rng() * 45));
+            state._mutateAcceptance({
+              deployment_id: depId,
+              advisory_id: exp.advisory_id,
+              from: dayBig,
+              until: dayBig + BigInt(dur),
+              day: dayBig,
+            });
+          }
+        }
       }
     }
 
@@ -459,20 +563,63 @@ function simulate(scenario, plannerFn) {
         arr.push(u);
       }
       for (const [depId, upgs] of byDep.entries()) {
-        const dep = state.deployments.get(depId);
-        const nextPkgs = new Map();
-        for (const [pk, info] of dep.packages.entries()) {
-          nextPkgs.set(pk, { ecosystem: info.ecosystem, package: info.package, version: info.version });
+        const failProb = scenario.depFailProb ? (scenario.depFailProb.get(depId) || 0) : 0;
+        const tm = truePackages.get(depId);
+        let changed = false;
+        // Deployment executes its upgrades (failing with failProb)
+        if (rng() >= failProb) {
+          for (const u of upgs) {
+            const pk = makePkgKey(u.ecosystem, u.package);
+            const cur = tm.get(pk);
+            if (!cur || compareVersions(parseVersion(u.ecosystem, u.version), parseVersion(cur.ecosystem, cur.version)) > 0) {
+              tm.set(pk, { ecosystem: u.ecosystem, package: u.package, version: u.version });
+              changed = true;
+            }
+          }
         }
-        for (const u of upgs) {
-          const pk = makePkgKey(u.ecosystem, u.package);
-          nextPkgs.set(pk, { ecosystem: u.ecosystem, package: u.package, version: u.version });
+        if (changed) {
+          const pkgSnapshot = Array.from(tm.values());
+          if (scenario.lateScanProb > 0 && scenario.maxLateDelay > 0 && rng() < scenario.lateScanProb) {
+            const delay = 1 + Math.floor(rng() * scenario.maxLateDelay);
+            const deliver = d + delay;
+            if (deliver < scenario.days) {
+              let arr = pendingDelayedScans.get(deliver);
+              if (!arr) { arr = []; pendingDelayedScans.set(deliver, arr); }
+              arr.push({ depId, scanDay: dayBig, packages: pkgSnapshot });
+            }
+          } else {
+            state._mutateScan(depId, dayBig, pkgSnapshot);
+          }
         }
-        state._mutateScan(depId, dayBig, Array.from(nextPkgs.values()));
       }
     }
 
-    totalLoss += computeDayLoss(state, dayBig);
+    // True loss on day d is computed from TRUE running packages (reflecting what actually ran after plan execution)
+    let dayLoss = 0n;
+    for (const dObj of scenario.deployments) {
+      const depId = dObj.deployment_id;
+      const dep = state.deployments.get(depId);
+      const crit = BigInt(dep.criticality);
+      const tm = truePackages.get(depId);
+      for (const [pk, pInfo] of tm.entries()) {
+        const advs = state.advisoriesByPkg.get(pk);
+        if (!advs) continue;
+        const parsed = parseVersion(pInfo.ecosystem, pInfo.version);
+        for (const adv of advs) {
+          if (adv.withdrawn_day !== null) continue;
+          if (!versionInRanges(parsed, adv.ranges)) continue;
+          if (state.getAcceptedUntil(depId, adv.advisory_id, dayBig, Infinity) !== null) continue;
+          const liveExp = state.exposuresByDep.get(depId).get(adv.advisory_id);
+          const openedDay = liveExp ? liveExp.opened_day : adv.published_day;
+          const fixBy = openedDay + slaOffset(adv.severity);
+          let w = crit * BigInt(adv.severity);
+          if (adv.exploited_day !== null && adv.exploited_day <= dayBig) w *= 10n;
+          if (dayBig > fixBy) w *= 5n;
+          dayLoss += w;
+        }
+      }
+    }
+    totalLoss += dayLoss;
   }
 
   latencies.sort((a, b) => a - b);
@@ -509,14 +656,34 @@ function run() {
       cfg: { seed: 606, numTeams: 10, numDeps: 80, numPkgs: 40, pkgsPerDep: 10, numAdvs: 160, days: 90, slots: 8, ecosystems: ['plain'], withDeps: false },
     },
     {
-      name: '7. MAX-SCALE Stage 3 stress (300 deps, 100 pkgs, 600 advs, 30 pkgs/dep, 180 days, WITH deps)',
-      cfg: { seed: 707, numTeams: 20, numDeps: 300, numPkgs: 100, pkgsPerDep: 30, releasesPerPkg: 18, numAdvs: 600, days: 180, slots: 12, withDeps: true, depDensity: 0.45, numYanks: 60, numFreezes: 120 },
+      name: '7. Stage 4 Acceptances (expiring + long acceptances, sparse windows)',
+      cfg: { seed: 401, numTeams: 10, numDeps: 80, numPkgs: 28, pkgsPerDep: 10, numAdvs: 140, days: 90, slots: 5, withDeps: true, depDensity: 0.4, windowPresets: [[0], [1], [2], [0, 3], [1, 4]], acceptProb: 0.04, shortAcceptFrac: 0.6, numAmendments: 25, numWithdrawals: 15 },
+    },
+    {
+      name: '8. Stage 4 Flaky deployments (25% fail 85%, 75% succeed 95%)',
+      cfg: { seed: 402, numTeams: 10, numDeps: 80, numPkgs: 30, pkgsPerDep: 10, numAdvs: 140, days: 90, slots: 6, ecosystems: ['plain'], withDeps: false, flakyFrac: 0.25, flakyFailProb: 0.85, reliableFailProb: 0.05 },
+    },
+    {
+      name: '9. Stage 4 Uniform failures (25%) + amendments + withdrawals + deps',
+      cfg: { seed: 403, numTeams: 10, numDeps: 80, numPkgs: 28, pkgsPerDep: 10, numAdvs: 140, days: 90, slots: 6, withDeps: true, depDensity: 0.5, uniformFailProb: 0.25, numAmendments: 30, numWithdrawals: 20, numFreezes: 30 },
+    },
+    {
+      name: '10. Stage 4 Delayed scans (40% delayed 1-5d) + mixed ecosystems',
+      cfg: { seed: 404, numTeams: 10, numDeps: 80, numPkgs: 28, pkgsPerDep: 10, numAdvs: 140, days: 90, slots: 5, withDeps: false, lateScanProb: 0.4, maxLateDelay: 5, uniformFailProb: 0.05 },
+    },
+    {
+      name: '11. Stage 4 Kitchen Sink (deps + acceptances + flaky + late scans + amendments)',
+      cfg: { seed: 405, numTeams: 10, numDeps: 90, numPkgs: 32, pkgsPerDep: 12, numAdvs: 160, days: 90, slots: 6, withDeps: true, depDensity: 0.5, acceptProb: 0.03, shortAcceptFrac: 0.5, flakyFrac: 0.2, flakyFailProb: 0.8, reliableFailProb: 0.1, lateScanProb: 0.25, maxLateDelay: 4, numAmendments: 30, numWithdrawals: 15, numYanks: 15, numFreezes: 40 },
+    },
+    {
+      name: '12. MAX-SCALE Stage 4 stress (300 deps, 100 pkgs, 600 advs, 30 pkgs/dep, 180 days, WITH deps)',
+      cfg: { seed: 707, numTeams: 20, numDeps: 300, numPkgs: 100, pkgsPerDep: 30, releasesPerPkg: 18, numAdvs: 600, days: 180, slots: 12, withDeps: true, depDensity: 0.45, numYanks: 60, numFreezes: 120, acceptProb: 0.01, numAmendments: 60, numWithdrawals: 30, uniformFailProb: 0.1 },
       skipBaselineOnMaxScale: false,
       baselineDays: 60,
     },
   ];
 
-  console.log('Stage 3 Planner Benchmark (planOptimized vs Stage 3 Starting Policy)');
+  console.log('Stage 4 Planner Benchmark (planOptimized vs Stage 4 Starting Policy)');
   console.log('='.repeat(100));
 
   for (const sc of scenarios) {
@@ -552,7 +719,7 @@ function run() {
   }
 
   console.log('='.repeat(100));
-  console.log('ALL STAGE 3 PLANNER BENCHMARKS & RULE 3/4 INVARIANT CHECKS PASSED!');
+  console.log('ALL STAGE 4 PLANNER BENCHMARKS & RULE 3/4 INVARIANT CHECKS PASSED!');
 }
 
 if (require.main === module) {
