@@ -130,7 +130,7 @@ async function testTokenRotationAndSameDayOrdering(baseUrl) {
   assert.strictEqual(accReplay.status, 201, accReplay.text);
   assert.deepStrictEqual(accReplay.json, acc1.json);
 
-  // Check order on GET /exposures: 401 -> 403 -> 404 -> 422 eco -> 422 limit/after -> 422 as_of -> 422 known
+  // Check order on GET /exposures: 401 -> 403 -> 422 query validation (limit/after/ecosystem/as_of/known) -> 404 deployment_id state lookup
   assertError(
     await httpRequest(baseUrl, 'GET', '/exposures', { token: 'bad', query: { as_of: -1, known: -5 } }),
     401,
@@ -148,9 +148,18 @@ async function testTokenRotationAndSameDayOrdering(baseUrl) {
       token: newT1,
       query: { deployment_id: 'd2', ecosystem: 'bogus', as_of: -1 },
     }),
+    422,
+    'validation_failed',
+    'exposures 422 invalid query param before query deployment_id state lookup'
+  );
+  assertError(
+    await httpRequest(baseUrl, 'GET', '/exposures', {
+      token: newT1,
+      query: { deployment_id: 'd2' },
+    }),
     404,
     'not_found',
-    'exposures 404 other team before 422'
+    'exposures 404 other team deployment_id'
   );
   assertError(
     await httpRequest(baseUrl, 'GET', '/exposures', {
